@@ -1,0 +1,28 @@
+Subject: [PATCH] WHENCE: record the downstream QCN9274 firmware
+
+The QCN9274 package uses the WLAN.WBE.1.6-01270 image from DD-WRT.
+Record it under a separate source path with the licence shipped by
+that tree. The package also installs the licence text.
+
+Link: https://github.com/mirror/dd-wrt/commit/2ccac38734461854756d4d674738b2191fbafaa1
+---
+--- a/WHENCE
++++ b/WHENCE
+@@ -4282,6 +4282,17 @@
+ 
+ Licence: Redistributable. See LICENSE.QualcommAtheros-ath10k for details
+ SPDX-License-Identifier: LicenseRef-LICENSE.QualcommAtheros-ath10k
++
++--------------------------------------------------------------------------
++
++Driver: ath12k - downstream QCN9274 WLAN.WBE.1.6 firmware
++
++File: dd-wrt/ath12k/QCN9274/hw2.0/firmware-2.bin
++Version: WLAN.WBE.1.6-01270-QCAHKSWPL_SILICONZ-1
++RawFile: LICENSES/LICENSE.qca-firmware
++
++Licence: Redistributable. See LICENSE.qca-firmware for details
++SPDX-License-Identifier: LicenseRef-LICENSE.qca-firmware
+ 
+ --------------------------------------------------------------------------
+ 
