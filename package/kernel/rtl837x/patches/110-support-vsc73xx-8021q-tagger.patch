@@ -1,0 +1,54 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] rtl8372n: default to the VSC73XX 802.1Q tagger
+
+Use the service-tag path consumed by Qualcomm PPE on IPQ5332.
+
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 33deec7..02624fb 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -508,6 +508,7 @@ static const struct rtl837x_chip_info rtl837x_chip_infos[] = {
+ static bool is_8021q_tag(enum dsa_tag_protocol tag_proto)
+ {
+ 	switch (tag_proto) {
++	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		return true;
+ 	default:
+@@ -1448,7 +1449,11 @@ static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
+ 
+ 	dev_dbg(priv->dev, "[%s]: proto: %d\n", __func__, proto);
+ 
++	if (!is_8021q_tag(proto) && proto != DSA_TAG_PROTO_RTL8_4)
++		return -EPROTONOSUPPORT;
++
+ 	switch (priv->tag_proto) {
++	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		ret = rtl8372n_teardown_tag_8021q(ds);
+ 		if (ret)
+@@ -1464,6 +1469,7 @@ static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
+ 	}
+ 
+ 	switch (proto) {
++	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		ret = rtl8372n_set_tag_8021q(ds);
+ 		if (ret)
+@@ -3219,6 +3225,7 @@ static int rtl8372n_setup(struct dsa_switch *ds)
+ 
+ 	rtnl_lock();
+ 	switch (priv->tag_proto) {
++	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+ 		ret = rtl8372n_set_tag_8021q(ds);
+ 		break;
+@@ -3295,7 +3302,7 @@ static const struct rtl837x_ops rtl8372n_ops = {
+ const struct rtl837x_variant rtl8372n_variant = {
+ 	.ds_ops_mdio = &rtl8372n_switch_ops_mdio,
+ 	.ops = &rtl8372n_ops,
+-	.def_tag_proto = DSA_TAG_PROTO_RTL8_4,
++	.def_tag_proto = DSA_TAG_PROTO_VSC73XX_8021Q,
+ 	.pl_mac_ops = &rtl8372n_phylink_mac_ops,
+ 	.chip_data_sz = sizeof(struct rtl8372n),
+ };

@@ -1,0 +1,16 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] rtl8372n: describe the switch module independently of its platform
+
+Use a generic module description. The upstream driver already propagates
+MDIO read failures.
+
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+index 0680b0f..a3c7b50 100644
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -303,4 +303,4 @@ mdio_module_driver(rtl837x_mdio_driver);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("StarField Xu <air_jinkela@163.com>");
+-MODULE_DESCRIPTION("rtl8372n switch driver for MT7988");
++MODULE_DESCRIPTION("Realtek RTL8372N DSA switch driver");
