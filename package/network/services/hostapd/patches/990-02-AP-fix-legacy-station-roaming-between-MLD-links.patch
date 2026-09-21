@@ -1,0 +1,45 @@
+From 4b5bcc3cd2d90a83c04bb0408dfef125ea306d7b Mon Sep 17 00:00:00 2001
+From: Hari Naraayana Desikan Kannan <quic_hnaraaya@quicinc.com>
+Date: Wed, 22 Jan 2025 15:15:03 +0530
+Subject: [PATCH] AP: fix legacy station roaming between MLD links
+
+The mainline cross-link authentication and SA Query handling tears down
+the previous association before installing the replacement. Keep a
+fallback for stale entries that reach association pruning.
+
+When either entry is a legacy station, remove stale userspace state on
+another link of the same AP MLD without removing the shared driver STA.
+Use the existing other_link_assoc state to identify the driver STA
+owner. Keep the partner entries of a multi-link association.
+
+Signed-off-by: Hari Naraayana Desikan Kannan <quic_hnaraaya@quicinc.com>
+Signed-off-by: Arunpandi Kannan <quic_arunpand@quicinc.com>
+Co-developed-by: Manish Dharanenthiran <mdharane@qti.qualcomm.com>
+Signed-off-by: Manish Dharanenthiran <mdharane@qti.qualcomm.com>
+Co-developed-by: Ramasamy Kaliappan <rkaliapp@qti.qualcomm.com>
+Signed-off-by: Ramasamy Kaliappan <rkaliapp@qti.qualcomm.com>
+---
+diff --git a/src/ap/utils.c b/src/ap/utils.c
+index e93e531..f2aaa00 100644
+--- a/src/ap/utils.c
++++ b/src/ap/utils.c
+@@ -75,8 +75,19 @@ static int prune_associations(struct hostapd_iface *iface, void *ctx)
+ 
+ #ifdef CONFIG_IEEE80211BE
+ 		if (data->mld_assoc_link_id >= 0 &&
++		    ap_sta_is_mld(ohapd, osta) &&
+ 		    osta->mld_assoc_link_id == data->mld_assoc_link_id)
+ 			continue;
++
++		if (data->hapd->mld && data->hapd->mld == ohapd->mld) {
++			if (data->mld_assoc_link_id < 0 ||
++			    !ap_sta_is_mld(ohapd, osta)) {
++				/* The new association owns the shared driver STA. */
++				osta->other_link_assoc = true;
++				ap_free_sta(ohapd, osta);
++			}
++			continue;
++		}
+ #endif /* CONFIG_IEEE80211BE */
+ 
+ 		wpa_printf(MSG_INFO, "%s: Prune association for " MACSTR,

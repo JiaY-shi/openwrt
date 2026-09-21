@@ -1,0 +1,42 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Sun, 16 Aug 2026 23:45:00 +0800
+Subject: [PATCH] AP: extend SA Query cleanup to legacy MLD reconnects
+
+A former MLD station can reconnect as a legacy station after its
+MLD profile was cleared. On an AP MLD, allow this station to reset
+its previous association after an MFP SA Query timeout.
+
+Retain the existing full-client-state, authentication and association
+rollback checks. Use the existing ap_sta_reset_prev_assoc() cleanup
+and clear the timeout only after a successful reset.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index e5c7c10..834bd8c 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -9891,8 +9891,8 @@ static void handle_assoc(struct hostapd_data *hapd,
+ 	 * DS of a non-AP MLD, whose keys are in the state machine of its
+ 	 * pending entry.
+ 	 */
+-	if (hapd->conf->wpa && ap_sta_is_mld(hapd, sta) &&
+-	    ((sta->flags & WLAN_STA_ASSOC) ||
++	if (hapd->conf->wpa && hapd->conf->mld_ap &&
++	    ((ap_sta_is_mld(hapd, sta) && (sta->flags & WLAN_STA_ASSOC)) ||
+ 	     ((sta->flags & WLAN_STA_MFP) && sta->sa_query_timed_out)) &&
+ 	    FULL_AP_CLIENT_STATE_SUPP(hapd->iface->drv_flags) &&
+ 	    (sta->auth_alg == WLAN_AUTH_OPEN ||
+diff --git a/src/ap/sta_info.c b/src/ap/sta_info.c
+index c9fabad..1d1faf2 100644
+--- a/src/ap/sta_info.c
++++ b/src/ap/sta_info.c
+@@ -384,6 +384,8 @@ int ap_sta_reset_prev_assoc(struct hostapd_data *hapd, struct sta_info *sta,
+ 	if (res < 0)
+ 		return -1;
+ 	sta->flags |= WLAN_STA_AUTH;
++	if (sta->sa_query_timed_out)
++		ap_sta_set_sa_query_timeout(hapd, sta, 0);
+ 	return 0;
+ }
+ 
