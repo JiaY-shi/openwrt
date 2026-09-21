@@ -1,0 +1,440 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] net: dsa: rtl8372n: preserve CPU port selection on bridged ports
+
+The VSC73XX tagger uses a per-port service VID for direct CPU
+transmission. Bridge join removes the standalone service VLAN and sets
+the shared bridge VID as the ingress default. Restore the per-port
+service VLAN with only the CPU and the target port as members. The
+normal DSA bridge leave path restores the standalone service VLAN.
+
+On a VLAN-unaware port with an 802.1Q upper, the shared bridge VID
+can cause the tagger to deliver incoming traffic to the wrong user
+port. Match the customer VID and ingress port in the switch C-to-S
+table and select the same per-port service VID. Keep the shared bridge
+VID for untagged traffic so hardware switching and Qualcomm PPE remain
+available. VLAN-aware ports continue to use the bridge VLAN table.
+
+Track the lifetime of VLAN uppers and restore the mappings when leaving
+VLAN filtering or reinitializing the tagger. Refuse new mappings when
+the hardware table is full.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 6e14af6..a32a5ca 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -147,6 +147,8 @@
+ #define   RTL837X_SVLAN_TRAP_CTRL_CPU_TYPE_MASK                  GENMASK(17, 16)
+ /* Per-C2SVID entry mapping a customer VID to a service VID */
+ #define RTL837X_VLAN_C2S_ENTRY_REG(_i)                          (0x57E0 + (((_i) << 3)))
++#define   RTL837X_VLAN_C2S_PORTS                                GENMASK(9, 0)
++#define   RTL837X_VLAN_C2S_CVID                                 GENMASK(21, 10)
+ 
+ /* Spanning tree port state, indexed by filtering id (FID) */
+ #define RTL837X_MSTI_CTRL_REG(_fid)       (0x5310 + (((_fid) << 2)))
+@@ -418,11 +420,17 @@ struct rtl8372n_port {
+ 	struct rtnl_link_stats64 stats;
+ };
+ 
++struct rtl8372n_c2s {
++	u16 vid;
++	u8 port;
++};
++
+ struct rtl8372n {
+ 	netdev_features_t csum_feature_backup;
+ 	bool pvid_enabled[RTL837X_NUM_PORTS];
+ 	bool dsa_tag_8021q_vid[VLAN_N_VID];
+ 	u16 dsa_tag_pvid[RTL837X_NUM_PORTS];
++	struct rtl8372n_c2s c2s[RTL837x_C2SIDXMAX + 1];
+ 	struct rtl8372n_port ports[RTL837X_NUM_PORTS];
+ 	const struct rtl837x_chip_info *chip_info;
+ 	/* MDIO bus address -> switch port, -1 if the address is unused */
+@@ -1303,9 +1311,153 @@ restore:
+ 	return ret;
+ }
+ 
+-static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
++static int rtl8372n_c2s_write(struct dsa_switch *ds, int slot,
++			      const struct rtl8372n_c2s *entry, bool enable)
++{
++	struct realtek_priv *priv = ds->priv;
++	u32 reg = RTL837X_VLAN_C2S_ENTRY_REG(slot);
++	u16 svid;
++	int ret;
++
++	if (!enable)
++		return rtl837x_reg_write(priv, reg + 4, 0);
++
++	svid = dsa_tag_8021q_standalone_vid(dsa_to_port(ds, entry->port));
++	ret = rtl837x_reg_write(priv, reg, svid);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_reg_write(priv, reg + 4,
++			       FIELD_PREP(RTL837X_VLAN_C2S_CVID, entry->vid) |
++			       FIELD_PREP(RTL837X_VLAN_C2S_PORTS, BIT(entry->port)));
++	if (ret && rtl837x_reg_write(priv, reg + 4, 0))
++		dev_err(priv->dev, "failed to clear C2S slot %d\n", slot);
++
++	return ret;
++}
++
++static bool rtl8372n_vlan_upper(const struct net_device *dev,
++			       const struct net_device *upper)
++{
++	return is_vlan_dev(upper) && vlan_dev_vlan_proto(upper) == htons(ETH_P_8021Q) &&
++	       vlan_dev_real_dev(upper) == dev && vlan_dev_vlan_id(upper);
++}
++
++/* Return the inserted slot plus one, or zero for an unchanged entry. */
++static int rtl8372n_c2s_update(struct dsa_switch *ds, int port, u16 vid, bool add)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip = priv->chip_data;
++	struct rtl8372n_c2s entry = { .vid = vid, .port = port };
++	int slot, empty = -1, ret;
++
++	for (slot = 0; slot < ARRAY_SIZE(chip->c2s); slot++) {
++		const struct rtl8372n_c2s *configured = &chip->c2s[slot];
++
++		if (configured->vid == vid && configured->port == port)
++			break;
++		if (!configured->vid && empty < 0)
++			empty = slot;
++	}
++
++	if (slot < ARRAY_SIZE(chip->c2s)) {
++		if (add)
++			return 0;
++	} else {
++		if (!add)
++			return 0;
++		if (empty < 0)
++			return -ENOSPC;
++		slot = empty;
++	}
++
++	ret = rtl8372n_c2s_write(ds, slot, &entry, add);
++	if (ret)
++		return ret;
++	chip->c2s[slot] = add ? entry : (struct rtl8372n_c2s) { };
++
++	return add ? slot + 1 : 0;
++}
++
++static int rtl8372n_c2s_port(struct dsa_switch *ds, int port, bool enable)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip = priv->chip_data;
++	DECLARE_BITMAP(slots, RTL837x_C2SIDXMAX + 1) = { };
++	struct net_device *dev = dsa_to_port(ds, port)->user;
++	unsigned long slot;
++	int ret;
++
++	if (enable) {
++		DECLARE_BITMAP(vids, VLAN_N_VID) = { };
++		struct net_device *upper;
++		struct list_head *iter;
++		unsigned long vid;
++
++		if (!dev)
++			return 0;
++
++		rcu_read_lock();
++		netdev_for_each_upper_dev_rcu(dev, upper, iter)
++			if (rtl8372n_vlan_upper(dev, upper))
++				__set_bit(vlan_dev_vlan_id(upper), vids);
++		rcu_read_unlock();
++
++		for_each_set_bit(vid, vids, VLAN_N_VID) {
++			ret = rtl8372n_c2s_update(ds, port, vid, true);
++			if (ret < 0)
++				goto restore;
++			if (ret)
++				__set_bit(ret - 1, slots);
++		}
++	} else {
++		for (slot = 0; slot < ARRAY_SIZE(chip->c2s); slot++) {
++			const struct rtl8372n_c2s *entry = &chip->c2s[slot];
++
++			if (!entry->vid || entry->port != port)
++				continue;
++			__set_bit(slot, slots);
++			ret = rtl8372n_c2s_write(ds, slot, entry, false);
++			if (ret)
++				goto restore;
++		}
++		for_each_set_bit(slot, slots, ARRAY_SIZE(chip->c2s))
++			chip->c2s[slot].vid = 0;
++	}
++
++	return 0;
++
++restore:
++	for_each_set_bit(slot, slots, ARRAY_SIZE(chip->c2s)) {
++		if (rtl8372n_c2s_write(ds, slot, &chip->c2s[slot], !enable))
++			dev_err(priv->dev, "failed to restore C2S slot %lu\n", slot);
++		else if (enable)
++			chip->c2s[slot].vid = 0;
++	}
++
++	return ret;
++}
++
++static void rtl8372n_c2s_clear(struct dsa_switch *ds)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip = priv->chip_data;
++
++	for (int slot = 0; slot < ARRAY_SIZE(chip->c2s); slot++) {
++		if (!chip->c2s[slot].vid)
++			continue;
++		if (rtl8372n_c2s_write(ds, slot, &chip->c2s[slot], false))
++			dev_err(priv->dev, "failed to clear C2S slot %d\n", slot);
++		else
++			chip->c2s[slot].vid = 0;
++	}
++}
++
++static int rtl8372n_set_tag_8021q(struct dsa_switch *ds,
++				 enum dsa_tag_protocol proto)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip = priv->chip_data;
+ 	struct dsa_port *dp;
+ 	int ret;
+ 
+@@ -1363,6 +1515,8 @@ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ 			return ret;
+ 	}
+ 
++	memset(chip->c2s, 0, sizeof(chip->c2s));
++
+ 	// Set Port Ingress Tag Action
+ 	/*
+ 	 *	UNASSIGN_PBSVID = 0,
+@@ -1393,11 +1547,18 @@ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ 						      dsa_port_is_vlan_filtering(dp));
+ 		if (ret)
+ 			goto unregister;
++		if (proto == DSA_TAG_PROTO_VSC73XX_8021Q &&
++		    !dsa_port_is_vlan_filtering(dp)) {
++			ret = rtl8372n_c2s_port(ds, dp->index, true);
++			if (ret)
++				goto unregister;
++		}
+ 	}
+ 
+ 	return 0;
+ 
+ unregister:
++	rtl8372n_c2s_clear(ds);
+ 	dsa_tag_8021q_unregister(ds);
+ 	return ret;
+ }
+@@ -1411,6 +1572,7 @@ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ 
+ 	chip_data = priv->chip_data;
+ 
++	rtl8372n_c2s_clear(ds);
+ 	if (ds->tag_8021q_ctx)
+ 		dsa_tag_8021q_unregister(ds);
+ 
+@@ -1553,7 +1715,7 @@ static int rtl8372n_change_tag_protocol(struct dsa_switch *ds,
+ 	switch (proto) {
+ 	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_set_tag_8021q(ds);
++		ret = rtl8372n_set_tag_8021q(ds, proto);
+ 		if (ret)
+ 			return ret;
+ 		break;
+@@ -1852,9 +2014,18 @@ static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 	if (ret)
+ 		goto undo_egress_mode;
+ 
++	if (priv->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q) {
++		ret = rtl8372n_c2s_port(ds, port, !vlan_filtering);
++		if (ret)
++			goto undo_egress_mode;
++	}
++
+ 	ret = rtl8372n_port_customer_vlan_mode(ds, port, vlan_filtering);
+-	if (ret)
++	if (ret) {
++		if (priv->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q)
++			rtl8372n_c2s_port(ds, port, vlan_filtering);
+ 		goto undo_egress_mode;
++	}
+ 
+ 	return 0;
+ 
+@@ -2176,6 +2347,33 @@ static int rtl8372n_port_bridge_flags(struct dsa_switch *ds, int port,
+ 	return 0;
+ }
+ 
++static int rtl8372n_add_precise_tx_vlan(struct dsa_switch *ds, int port)
++{
++	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct dsa_port *dp = dsa_to_port(ds, port);
++	unsigned int cpu = dsa_upstream_port(ds, port);
++	struct rtl837x_vlan_data vlan = {
++		.mbr = BIT(port) | BIT(cpu),
++		.untag = BIT(port),
++		.ivl_en = 1,
++	};
++	u16 vid = dsa_tag_8021q_standalone_vid(dp);
++	int ret;
++
++	if (!dsa_is_cpu_port(ds, cpu))
++		return 0;
++
++	/* Only the CPU and the target port are members. Keep the bridge S-VID
++	 * as the port's ingress default.
++	 */
++	ret = rtl837x_vlan_set(priv, vid, &vlan);
++	if (!ret)
++		chip_data->dsa_tag_8021q_vid[vid] = true;
++
++	return ret;
++}
++
+ static int
+ rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
+ 			  struct dsa_bridge bridge,
+@@ -2192,6 +2390,12 @@ rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
+ 		ret = dsa_tag_8021q_bridge_join(ds, port, bridge, tx_fwd_offload, extack);
+ 		if (ret)
+ 			return ret;
++
++		if (priv->tag_proto == DSA_TAG_PROTO_VSC73XX_8021Q) {
++			ret = rtl8372n_add_precise_tx_vlan(ds, port);
++			if (ret)
++				goto leave_tag_8021q;
++		}
+ 	}
+ 
+ 	/* Loop over all other ports than the current one */
+@@ -2253,6 +2457,7 @@ fail_rollback:
+ 					dp->index, port, r);
+ 		}
+ 	}
++leave_tag_8021q:
+ 	if (tag_8021q)
+ 		dsa_tag_8021q_bridge_leave(ds, port, bridge);
+ 	return ret;
+@@ -3375,7 +3580,7 @@ static int rtl8372n_setup(struct dsa_switch *ds)
+ 	switch (priv->tag_proto) {
+ 	case DSA_TAG_PROTO_VSC73XX_8021Q:
+ 	case DSA_TAG_PROTO_MXL862_8021Q:
+-		ret = rtl8372n_set_tag_8021q(ds);
++		ret = rtl8372n_set_tag_8021q(ds, priv->tag_proto);
+ 		break;
+ 	case DSA_TAG_PROTO_RTL8_4:
+ 		ret = rtl8372n_set_tag_rtl(ds);
+@@ -3437,6 +3642,56 @@ static const struct dsa_switch_ops rtl8372n_switch_ops_mdio = {
+ 	.set_mac_eee		= rtl8372n_set_mac_eee,
+ };
+ 
++/* A shared bridge service VID omits the original ingress port. VLAN uppers
++ * on a user port need the exact port before the bridge receive handler runs.
++ * Match only those customer VIDs. Untagged traffic keeps the shared service
++ * VID used by the bridge and Qualcomm PPE.
++ */
++static int rtl8372n_vlan_upper_event(struct notifier_block *nb,
++				     unsigned long event, void *data)
++{
++	struct netdev_notifier_changeupper_info *info = data;
++	struct net_device *dev, *upper;
++	struct realtek_priv *priv;
++	struct dsa_port *dp;
++	int ret;
++	u16 vid;
++
++	if (event != NETDEV_CHANGEUPPER)
++		return NOTIFY_DONE;
++
++	dev = netdev_notifier_info_to_dev(data);
++	upper = info->upper_dev;
++	if (!dsa_user_dev_check(dev) || !rtl8372n_vlan_upper(dev, upper))
++		return NOTIFY_DONE;
++
++	dp = dsa_port_from_netdev(dev);
++	if (IS_ERR(dp) || dp->ds->ops != &rtl8372n_switch_ops_mdio)
++		return NOTIFY_DONE;
++
++	priv = dp->ds->priv;
++	if (priv->tag_proto != DSA_TAG_PROTO_VSC73XX_8021Q ||
++	    dsa_port_is_vlan_filtering(dp))
++		return NOTIFY_DONE;
++
++	vid = vlan_dev_vlan_id(upper);
++	ret = rtl8372n_c2s_update(dp->ds, dp->index, vid, info->linking);
++	if (ret >= 0)
++		return NOTIFY_DONE;
++	if (ret == -ENOSPC)
++		NL_SET_ERR_MSG_MOD(info->info.extack, "RTL8372N VLAN mapping table is full");
++	else
++		dev_err(priv->dev, "failed to %s VLAN %u on port %u: %d\n",
++			info->linking ? "map" : "unmap", vid, dp->index, ret);
++
++	return notifier_from_errno(ret);
++}
++
++struct notifier_block rtl8372n_netdev_notifier = {
++	.notifier_call = rtl8372n_vlan_upper_event,
++	.priority = INT_MIN,
++};
++
+ static const struct rtl837x_ops rtl8372n_ops = {
+ 	.detect		= rtl8372n_detect,
+ 	.get_vlan_4k	= rtl8372n_get_vlan_4k,
+diff --git a/src/rtl837x.h b/src/rtl837x.h
+index f4418e9..1c8dd26 100644
+--- a/src/rtl837x.h
++++ b/src/rtl837x.h
+@@ -152,5 +152,6 @@ int rtl837x_sds_reg_bits_read(struct realtek_priv *priv, u8 sds_idx,
+ 			      u16 sds_page, u16 sds_reg, u16 mask, u16 *pdata);
+ 
+ extern const struct rtl837x_variant rtl8372n_variant;
++extern struct notifier_block rtl8372n_netdev_notifier;
+ 
+ #endif
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+index 0abf6e3..e0587a0 100644
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -300,7 +300,28 @@ static struct mdio_driver rtl837x_mdio_driver = {
+ 	.shutdown = rtl837x_mdio_shutdown,
+ };
+ 
+-mdio_module_driver(rtl837x_mdio_driver);
++static int __init rtl837x_mdio_init(void)
++{
++	int ret;
++
++	ret = register_netdevice_notifier(&rtl8372n_netdev_notifier);
++	if (ret)
++		return ret;
++
++	ret = mdio_driver_register(&rtl837x_mdio_driver);
++	if (ret)
++		unregister_netdevice_notifier(&rtl8372n_netdev_notifier);
++
++	return ret;
++}
++module_init(rtl837x_mdio_init);
++
++static void __exit rtl837x_mdio_exit(void)
++{
++	mdio_driver_unregister(&rtl837x_mdio_driver);
++	unregister_netdevice_notifier(&rtl8372n_netdev_notifier);
++}
++module_exit(rtl837x_mdio_exit);
+ 
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("StarField Xu <air_jinkela@163.com>");

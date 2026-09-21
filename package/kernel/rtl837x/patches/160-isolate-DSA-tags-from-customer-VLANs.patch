@@ -1,0 +1,189 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Sat, 10 Oct 2026 17:10:00 +0800
+Subject: [PATCH] net: dsa: rtl8372n: isolate DSA tags from customer VLANs
+
+Carry the DSA port or bridge identity in an outer 802.1ad tag for PPE.
+Preserve customer 802.1Q tags on VLAN-unaware ports and apply VLAN membership
+and egress policy between user and CPU ports when filtering is enabled.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 41e4655..c146e75 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -663,6 +663,10 @@ static int rtl8372n_set_pvid(struct realtek_priv *priv, int port,
+ 
+ 	/* When a port have its pvid, untagged frame will marked the port pvid and forward */
+ 	dsa_switch_for_each_available_port(dp, ds) {
++		if (ds->tag_8021q_ctx &&
++		    dsa_is_cpu_port(ds, port) != dsa_port_is_cpu(dp))
++			continue;
++
+ 		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, false);
+ 		if (ret)
+ 			goto undo_vlan_keep;
+@@ -741,6 +745,10 @@ static int rtl8372n_clean_pvid(struct realtek_priv *priv, int port, u16 vid)
+ 	 * forwarded as-is and must not carry a VID 0.
+ 	 */
+ 	dsa_switch_for_each_available_port(dp, ds) {
++		if (ds->tag_8021q_ctx &&
++		    dsa_is_cpu_port(ds, port) != dsa_port_is_cpu(dp))
++			continue;
++
+ 		ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, dp->index, true);
+ 		if (ret)
+ 			goto undo_vlan_keep;
+@@ -758,6 +766,7 @@ undo_vlan_keep:
+ 	}
+ 
+ 	(void)rtl837x_vlan_port_set_pvid(priv, port, prev_pvid);
++	chip_data->pvid_enabled[port] = !!prev_pvid;
+ 
+ undo_set_framefilter:
+ 	if (prev_accepted_frame != accepted_frame)
+@@ -1399,9 +1408,61 @@ static int rtl8372n_teardown_tag_rtl(struct dsa_switch *ds)
+ 	return 0;
+ }
+ 
++/* The CPU is the only service port. Keep customer tags intact for
++ * VLAN-unaware ports and apply the customer VLAN table in both directions
++ * for VLAN-aware ports.
++ */
++static int rtl8372n_port_customer_vlan_mode(struct dsa_switch *ds, int port,
++					   bool vlan_filtering)
++{
++	struct realtek_priv *priv = ds->priv;
++	u32 cpu_keep, user_keep, user_transparent;
++	bool preserve_tags = !vlan_filtering;
++	int cpu, ret, err;
++
++	if (!ds->tag_8021q_ctx || !dsa_is_user_port(ds, port))
++		return 0;
++
++	cpu = dsa_upstream_port(ds, port);
++	ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, cpu, &cpu_keep);
++	if (ret)
++		return ret;
++	ret = rtl837x_vlan_port_get_egress_vlan_keep_mbr(priv, port, &user_keep);
++	if (ret)
++		return ret;
++	ret = rtl837x_vlan_port_get_transparent_mbr(priv, port, &user_transparent);
++	if (ret)
++		return ret;
++
++	ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, cpu, preserve_tags);
++	if (ret)
++		goto restore;
++	ret = rtl837x_vlan_port_set_egress_vlan_keep(priv, cpu, port, preserve_tags);
++	if (ret)
++		goto restore;
++
++	/* The generic VLAN callback already sets transparency from user to CPU. */
++	ret = rtl837x_vlan_port_set_transparent(priv, cpu, port, preserve_tags);
++	if (!ret)
++		return 0;
++
++restore:
++	err = rtl837x_vlan_port_set_egress_vlan_keep(priv, port, cpu,
++						   cpu_keep & BIT(port));
++	err |= rtl837x_vlan_port_set_egress_vlan_keep(priv, cpu, port,
++						    user_keep & BIT(cpu));
++	err |= rtl837x_vlan_port_set_transparent(priv, cpu, port,
++						user_transparent & BIT(cpu));
++	if (err)
++		dev_err(priv->dev, "failed to restore port %d VLAN tag policy\n", port);
++
++	return ret;
++}
++
+ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	struct dsa_port *dp;
+ 	int ret;
+ 
+ 	//  bit0: internal cpu; bit1: external cpu
+@@ -1439,7 +1500,7 @@ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ 		return ret;
+ 
+ 	// Set custom TPID
+-	ret = rtl837x_reg_write(priv, RTL837X_VS_GLB_CTRL_REG, ETH_P_8021Q);
++	ret = rtl837x_reg_write(priv, RTL837X_VS_GLB_CTRL_REG, ETH_P_8021AD);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1470,11 +1531,31 @@ static int rtl8372n_set_tag_8021q(struct dsa_switch *ds)
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021Q));
+-	if (ret)
++	ret = dsa_tag_8021q_register(ds, htons(ETH_P_8021AD));
++	if (ret) {
++		ds->tag_8021q_ctx = NULL;
+ 		return ret;
++	}
++
++	dsa_switch_for_each_cpu_port(dp, ds) {
++		ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, dp->index,
++							    RTL837X_VLAN_EGRESS_MODE_ORIGINAL);
++		if (ret)
++			goto unregister;
++	}
++
++	dsa_switch_for_each_user_port(dp, ds) {
++		ret = rtl8372n_port_customer_vlan_mode(ds, dp->index,
++						      dsa_port_is_vlan_filtering(dp));
++		if (ret)
++			goto unregister;
++	}
+ 
+ 	return 0;
++
++unregister:
++	dsa_tag_8021q_unregister(ds);
++	return ret;
+ }
+ 
+ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+@@ -1838,7 +1919,7 @@ static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 					bool vlan_filtering, struct netlink_ext_ack *extack)
+ {
+ 	enum rtl837x_frame_ingress prev_accepted_frame, accepted_frame;
+-	enum rtl837x_vlan_egress_mode mode;
++	enum rtl837x_vlan_egress_mode prev_mode, mode;
+ 	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+ 	u32 configured_ports = 0;
+@@ -1857,6 +1938,10 @@ static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 		return ret;
+ 	}
+ 
++	ret = rtl837x_vlan_port_get_vlan_egress_mode(priv, port, &prev_mode);
++	if (ret)
++		return ret;
++
+ 	/* While filtering, only accepts untagged frames if PVID is enabled */
+ 	accepted_frame = RTL837X_FRAME_TYPE_ANY_FRAME;
+ 	if (vlan_filtering)
+@@ -1907,11 +1992,16 @@ static int rtl8372n_port_vlan_filtering(struct dsa_switch *ds, int port,
+ 
+ 	ret = rtl837x_vlan_port_set_vlan_egress_mode(priv, port, mode);
+ 	if (ret)
+-		goto undo_set_framefilter;
++		goto undo_egress_mode;
+ 
+-	return ret;
++	ret = rtl8372n_port_customer_vlan_mode(ds, port, vlan_filtering);
++	if (ret)
++		goto undo_egress_mode;
+ 
+-undo_set_framefilter:
++	return 0;
++
++undo_egress_mode:
++	rtl837x_vlan_port_set_vlan_egress_mode(priv, port, prev_mode);
+ 	if (prev_accepted_frame != accepted_frame)
+ 		rtl837x_vlan_port_set_framefilter(priv, port,
+ 						  prev_accepted_frame);

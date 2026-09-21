@@ -1,0 +1,373 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] rtl8372n: complete tag_8021q VLAN and bridge offload
+
+Keep standalone and bridge service VIDs distinct. Program CPU membership
+for customer VLANs and map VLAN-unaware FDB/MDB entries to the appropriate
+DSA port or bridge VID.
+
+diff --git a/src/rtl8372n.c b/src/rtl8372n.c
+index 02624fb..69568d0 100644
+--- a/src/rtl8372n.c
++++ b/src/rtl8372n.c
+@@ -419,7 +419,8 @@ struct rtl8372n_port {
+ struct rtl8372n {
+ 	netdev_features_t csum_feature_backup;
+ 	bool pvid_enabled[RTL837X_NUM_PORTS];
+-	bool dsa_tag_8021q_vid[4096];
++	bool dsa_tag_8021q_vid[VLAN_N_VID];
++	u16 dsa_tag_pvid[RTL837X_NUM_PORTS];
+ 	struct rtl8372n_port ports[RTL837X_NUM_PORTS];
+ 	const struct rtl837x_chip_info *chip_info;
+ 	/* MDIO bus address -> switch port, -1 if the address is unused */
+@@ -1332,7 +1333,7 @@ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ 	vlan_data.ivl_en = 1;
+ 
+ 	// Remove s-tag vlan entries
+-	for (int i = 0; i < 4096; i++) {
++	for (int i = 0; i < VLAN_N_VID; i++) {
+ 		if (chip_data->dsa_tag_8021q_vid[i]) {
+ 			chip_data->dsa_tag_8021q_vid[i] = false;
+ 			rtl837x_vlan_set(priv, i, &vlan_data);
+@@ -1343,6 +1344,7 @@ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ 		rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(dp->index),
+ 				       RTL837X_VS_PORT_DFLT_SVID_MASK(dp->index), 0
+ 				);
++		chip_data->dsa_tag_pvid[dp->index] = 0;
+ 	}
+ 
+ 	(void)rtl837x_lut_l2_flush_all(priv);
+@@ -1352,60 +1354,54 @@ static int rtl8372n_teardown_tag_8021q(struct dsa_switch *ds)
+ static int rtl8372n_tag_8021q_vlan_add(struct dsa_switch *ds, int port,
+ 				       u16 vid, u16 flags)
+ {
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
+-	u32 member = 0, untag = 0;
+-	int ret = 0;
+-
+-	chip_data = priv->chip_data;
++	struct rtl8372n *chip_data = priv->chip_data;
++	bool pvid = flags & BRIDGE_VLAN_INFO_PVID;
++	u32 untag = dsa_is_user_port(ds, port) ? BIT(port) : 0;
++	int ret;
+ 
+-	dev_dbg(priv->dev, "[%s]: port: %d, vid:%u, flags: %u\n", __func__, port, vid, flags);
++	if (!vid || vid >= VLAN_N_VID)
++		return -EINVAL;
+ 
+-	// Set Port SVID
+-	if (flags & BRIDGE_VLAN_INFO_PVID)
++	if (pvid) {
+ 		ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-					     RTL837X_VS_PORT_DFLT_SVID_MASK(port), vid
+-				);
+-	if (ret)
+-		return ret;
+-
+-	member |= BIT(port);
+-	if (dsa_is_user_port(ds, port))
+-		untag |= BIT(port);
++					    RTL837X_VS_PORT_DFLT_SVID_MASK(port), vid);
++		if (ret)
++			return ret;
++	}
+ 
+-	ret = rtl8372n_vlan_update(priv, vid, member, untag, 0);
+-	if (ret)
+-		goto fail_rollback;
++	ret = rtl8372n_vlan_update(priv, vid, BIT(port), untag, 0);
++	if (ret) {
++		if (pvid)
++			rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
++					       RTL837X_VS_PORT_DFLT_SVID_MASK(port),
++					       chip_data->dsa_tag_pvid[port]);
++		return ret;
++	}
+ 
+ 	chip_data->dsa_tag_8021q_vid[vid] = true;
+-	return 0;
++	if (pvid)
++		chip_data->dsa_tag_pvid[port] = vid;
+ 
+-fail_rollback:
+-	dev_err(priv->dev, "failed to add 8021q tag for port(%d) vid: %u\n", port, vid);
+-
+-	if (flags & BRIDGE_VLAN_INFO_PVID)
+-		rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-				       RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0
+-				);
+-	return ret;
++	return 0;
+ }
+ 
+ static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
+ 				       u16 vid)
+ {
+-	struct rtl837x_vlan_data vlan_data;
+-	struct rtl8372n *chip_data;
+ 	struct realtek_priv *priv = ds->priv;
++	struct rtl8372n *chip_data = priv->chip_data;
++	struct rtl837x_vlan_data vlan_data, old_vlan;
+ 	int ret;
+ 
+-	chip_data = priv->chip_data;
+-
+-	dev_dbg(priv->dev, "[%s]: port: %d, vid: %u\n", __func__, port, vid);
++	if (!vid || vid >= VLAN_N_VID)
++		return -EINVAL;
+ 
+-	ret = rtl837x_vlan_get(priv, vid, &vlan_data);
++	ret = rtl837x_vlan_get(priv, vid, &old_vlan);
+ 	if (ret)
+ 		return ret;
+ 
++	vlan_data = old_vlan;
+ 	vlan_data.mbr &= ~BIT(port);
+ 	vlan_data.untag &= ~BIT(port);
+ 	vlan_data.ivl_en = 1;
+@@ -1416,27 +1412,23 @@ static int rtl8372n_tag_8021q_vlan_del(struct dsa_switch *ds, int port,
+ 	}
+ 
+ 	ret = rtl837x_vlan_set(priv, vid, &vlan_data);
+-	if (ret) {
+-		dev_err(priv->dev,
+-			"failed to remove SVLAN %u\n",
+-			vid);
++	if (ret)
+ 		return ret;
+-	}
+ 
+-	chip_data->dsa_tag_8021q_vid[vid] = false;
+-
+-	// Clean Port SVID
+-	if (dsa_is_user_port(ds, port))
++	if (chip_data->dsa_tag_pvid[port] == vid) {
+ 		ret = rtl837x_reg_bits_write(priv, RTL837X_VS_PORT_DFLT_SVID_REG(port),
+-					     RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0
+-				);
+-	if (ret) {
+-		dev_err(priv->dev,
+-			"failed to clean port(%d) SVID %u\n",
+-			port, vid);
+-		return ret;
++					    RTL837X_VS_PORT_DFLT_SVID_MASK(port), 0);
++		if (ret) {
++			if (rtl837x_vlan_set(priv, vid, &old_vlan))
++				dev_err(priv->dev, "failed to restore service VLAN %u\n", vid);
++			return ret;
++		}
++
++		chip_data->dsa_tag_pvid[port] = 0;
+ 	}
+ 
++	chip_data->dsa_tag_8021q_vid[vid] = !!vlan_data.mbr;
++
+ 	return 0;
+ }
+ 
+@@ -1829,9 +1821,12 @@ static int rtl8372n_vlan_add(struct dsa_switch *ds, int port,
+ 
+ 	member |= BIT(port);
+ 
+-	if (untagged)
++	if (untagged && !dsa_is_cpu_port(ds, port))
+ 		untag |= BIT(port);
+ 
++	if (dsa_is_user_port(ds, port))
++		member |= dsa_cpu_ports(ds);
++
+ 	dev_dbg(priv->dev, "[%s] add VLAN %d on port %d, %s, %s\n", __func__,
+ 		vlan->vid, port, untagged ? "untagged" : "tagged",
+ 		pvid ? "PVID" : "no PVID");
+@@ -1910,6 +1905,11 @@ static int rtl8372n_vlan_del(struct dsa_switch *ds, int port,
+ 	vlan_data.untag &= ~BIT(port);
+ 	vlan_data.ivl_en = 1;
+ 
++	if (dsa_is_user_port(ds, port) && !(vlan_data.mbr & dsa_user_ports(ds))) {
++		vlan_data.mbr &= ~dsa_cpu_ports(ds);
++		vlan_data.untag &= ~dsa_cpu_ports(ds);
++	}
++
+ 	if (!vlan_data.mbr) {
+ 		vlan_data.untag = 0;
+ 		vlan_data.fid = 0;
+@@ -2051,10 +2051,17 @@ rtl8372n_port_bridge_join(struct dsa_switch *ds, int port,
+ 			   struct netlink_ext_ack *extack)
+ {
+ 	struct realtek_priv *priv = ds->priv;
++	bool tag_8021q = is_8021q_tag(priv->tag_proto);
+ 	struct dsa_port *dp;
+ 	u32 port_bitmap = 0;
+ 	int ret;
+ 
++	if (tag_8021q) {
++		ret = dsa_tag_8021q_bridge_join(ds, port, bridge, tx_fwd_offload, extack);
++		if (ret)
++			return ret;
++	}
++
+ 	/* Loop over all other ports than the current one */
+ 	dsa_switch_for_each_user_port(dp, ds) {
+ 		/* Not on this bridge */
+@@ -2114,6 +2121,8 @@ fail_rollback:
+ 					dp->index, port, r);
+ 		}
+ 	}
++	if (tag_8021q)
++		dsa_tag_8021q_bridge_leave(ds, port, bridge);
+ 	return ret;
+ }
+ 
+@@ -2160,6 +2169,9 @@ rtl8372n_port_bridge_leave(struct dsa_switch *ds, int port,
+ 		dev_err(priv->dev,
+ 			"failed to disable learning on port %d: %pe\n",
+ 			port, ERR_PTR(ret));
++
++	if (is_8021q_tag(priv->tag_proto))
++		dsa_tag_8021q_bridge_leave(ds, port, bridge);
+ }
+ 
+ static int rtl8372n_set_mac_eee(struct dsa_switch *ds, int port, struct ethtool_keee *eee)
+@@ -2240,87 +2252,49 @@ rtl8372n_port_fdb_static_del(struct realtek_priv *priv,
+ 	return rtl837x_lut_del(priv, entry.addr);
+ }
+ 
++static u16 rtl8372n_db_vid(struct realtek_priv *priv, u16 vid, struct dsa_db db)
++{
++	if (vid || !is_8021q_tag(priv->tag_proto))
++		return vid;
++
++	switch (db.type) {
++	case DSA_DB_PORT:
++		return dsa_tag_8021q_standalone_vid(db.dp);
++	case DSA_DB_BRIDGE:
++		return dsa_tag_8021q_bridge_vid(db.bridge.num);
++	default:
++		return vid;
++	}
++}
++
+ static int
+ rtl8372n_port_fdb_add(struct dsa_switch *ds, int port,
+-		      const unsigned char *addr, u16 vid,
+-		    struct dsa_db db)
++		      const unsigned char *addr, u16 vid, struct dsa_db db)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+-	int ret;
+ 
+ 	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	dev_dbg(priv->dev, "[%s]:type: %s port:%d vid:%04d\n", __func__,
+-		db.type == DSA_DB_PORT ? "DSA_DB_PORT" : "DSA_DB_BRIDGE",
+-					port, vid);
+-
+-	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
+-		/*
+-		 * When the DSA tag protocol is DSA_TAG_PROTO_MXL862_8021Q, the L2 VLAN
+-		 * learned on the CPU port is the 802.1q DSA TAG rather than the port's own
+-		 * VLAN ID.
+-		 * We need add the correct fdb entry
+-		 */
+-		if (!vid) {
+-			struct dsa_port *dp;
+-
+-			dsa_switch_for_each_user_port(dp, ds) {
+-				/* Add static fdb entry */
+-				vid = dsa_tag_8021q_standalone_vid(dp);
+-				ret = rtl8372n_port_fdb_static_add(priv, port,
+-								   addr, vid);
+-				if (ret)
+-					return ret;
+-			}
+-			return 0;
+-		}
+-	}
+-
+-	if (db.type == DSA_DB_PORT && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid)
+-			vid = dsa_tag_8021q_standalone_vid(db.dp);
+-	}
+-
+-	return rtl8372n_port_fdb_static_add(priv, port, addr, vid);
++	return rtl8372n_port_fdb_static_add(priv, port, addr,
++					    rtl8372n_db_vid(priv, vid, db));
+ }
+ 
+ static int
+ rtl8372n_port_fdb_del(struct dsa_switch *ds, int port,
+-		      const unsigned char *addr, u16 vid,
+-		    struct dsa_db db)
++		      const unsigned char *addr, u16 vid, struct dsa_db db)
+ {
+ 	struct realtek_priv *priv = ds->priv;
+-	int ret;
++	u16 hw_vid;
+ 
+ 	if (db.type != DSA_DB_PORT && db.type != DSA_DB_BRIDGE)
+ 		return -EOPNOTSUPP;
+ 
+-	if (dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
++	hw_vid = rtl8372n_db_vid(priv, vid, db);
++	if (hw_vid == vid && dsa_fdb_present_in_other_db(ds, port, addr, vid, db))
+ 		return 0;
+ 
+-	if (db.type == DSA_DB_BRIDGE && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid) {
+-			struct dsa_port *dp;
+-
+-			dsa_switch_for_each_user_port(dp, ds) {
+-				/* Del static fdb entry */
+-				vid = dsa_tag_8021q_standalone_vid(dp);
+-				ret = rtl8372n_port_fdb_static_del(priv, addr,
+-								   vid);
+-				if (ret)
+-					return ret;
+-			}
+-			return 0;
+-		}
+-	}
+-
+-	if (db.type == DSA_DB_PORT && is_8021q_tag(priv->tag_proto)) {
+-		if (!vid)
+-			vid = dsa_tag_8021q_standalone_vid(db.dp);
+-	}
+-
+-	return rtl8372n_port_fdb_static_del(priv, addr, vid);
++	return rtl8372n_port_fdb_static_del(priv, addr, hw_vid);
+ }
+ 
+ static int
+@@ -2363,7 +2337,7 @@ rtl8372n_port_mdb_add(struct dsa_switch *ds, int port,
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
+ 	const u8 *addr = mdb->addr;
+-	u16 vid = mdb->vid;
++	u16 vid = rtl8372n_db_vid(priv, mdb->vid, db);
+ 	int ret;
+ 
+ 	memcpy(entry.mc.key.mac_addr, addr, ETH_ALEN);
+@@ -2407,7 +2381,7 @@ rtl8372n_port_mdb_del(struct dsa_switch *ds, int port,
+ 	struct rtl837x_lut_entry entry = {0};
+ 	struct realtek_priv *priv = ds->priv;
+ 	const u8 *addr = mdb->addr;
+-	u16 vid = mdb->vid;
++	u16 vid = rtl8372n_db_vid(priv, mdb->vid, db);
+ 	int ret;
+ 
+ 	dev_dbg(priv->dev, "[%s]:mac:%pM port:%d vid:%04d\n",
+diff --git a/src/rtl837x_mdio.c b/src/rtl837x_mdio.c
+index a3c7b50..0361dbf 100644
+--- a/src/rtl837x_mdio.c
++++ b/src/rtl837x_mdio.c
+@@ -227,6 +227,9 @@ static int rtl837x_mdio_probe(struct mdio_device *mdiodev)
+ 	priv->ds->ops = var->ds_ops_mdio;
+ 	if (var->pl_mac_ops)
+ 		priv->ds->phylink_mac_ops = var->pl_mac_ops;
++	priv->ds->phys_mii_mask = GENMASK(7, 4);
++	priv->ds->untag_bridge_pvid = true;
++	priv->ds->max_num_bridges = DSA_TAG_8021Q_MAX_NUM_BRIDGES;
+ 
+ 	ret = dsa_register_switch(priv->ds);
+ 	if (ret) {
