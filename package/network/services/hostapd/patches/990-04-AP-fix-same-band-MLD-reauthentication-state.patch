@@ -1,0 +1,116 @@
+From: JiaY-shi <shi05275@163.com>
+Date: Tue, 18 Aug 2026 03:20:00 +0800
+Subject: [PATCH] AP: fix same-band MLD reauthentication state
+
+Keep the negotiated MLD profile of an authorized PMF station during
+reauthentication. Free independent state machines left by failed
+authentication on partner links before installing a new profile.
+
+Use the current authentication reply address and the known link
+address when matching an SAE Confirm. FT and FILS replies already
+use the exchange address stored by hostapd.
+
+Co-developed-by: Ramasamy Kaliappan <rkaliapp@qti.qualcomm.com>
+Signed-off-by: Ramasamy Kaliappan <rkaliapp@qti.qualcomm.com>
+Co-developed-by: Sowmiya Sree Elavalagan <ssreeela@qti.qualcomm.com>
+Signed-off-by: Sowmiya Sree Elavalagan <ssreeela@qti.qualcomm.com>
+Co-developed-by: Aditya Kumar Singh <aditya.kumar.singh@oss.qualcomm.com>
+Signed-off-by: Aditya Kumar Singh <aditya.kumar.singh@oss.qualcomm.com>
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/src/ap/ieee802_11.c b/src/ap/ieee802_11.c
+index 834bd8c..6b15312 100644
+--- a/src/ap/ieee802_11.c
++++ b/src/ap/ieee802_11.c
+@@ -5700,6 +5700,34 @@ static const u8 * auth_peer_link_addr(struct hostapd_data *hapd,
+ }
+ 
+ 
++static void ap_sta_clear_failed_mld_auth(struct hostapd_data *hapd,
++					 struct sta_info *sta)
++{
++	struct hostapd_data *link;
++
++	for_each_mld_link(link, hapd) {
++		struct sta_info *link_sta;
++		struct wpa_state_machine *sm;
++
++		if (link == hapd)
++			continue;
++
++		link_sta = ap_get_sta(link, sta->addr);
++		if (!link_sta ||
++		    ((link_sta->flags & WLAN_STA_MFP) &&
++		     ap_sta_is_authorized(link_sta)))
++			continue;
++
++		sm = link_sta->wpa_sm;
++		if (!sm || sm == sta->wpa_sm)
++			continue;
++
++		clear_wpa_sm_for_all_sta(link, sm);
++		wpa_auth_sta_deinit(sm);
++	}
++}
++
++
+ /* A non-MLO STA with the MLD MAC address is the non-AP MLD itself (IEEE Std
+  * 802.11be-2024, 4.5.3.3). Management frame protection keeps its association
+  * until the SA Query procedure ends it (IEEE Std 802.11-2024, 11.3.5.3 e)). */
+@@ -6341,7 +6369,8 @@ static void handle_auth(struct hostapd_data *hapd,
+ 		sta->non_mld_peer = false;
+ 	}
+ 
+-	if ((!sta->added_unassoc || link_addr_changed) &&
++	if ((!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta)) &&
++	    (!sta->added_unassoc || link_addr_changed) &&
+ 	    auth_transaction == 1 && !sta->non_mld_peer) {
+ 		ap_sta_free_sta_profile(&sta->mld_info);
+ 		os_memset(&sta->mld_info, 0, sizeof(sta->mld_info));
+@@ -6351,6 +6380,7 @@ static void handle_auth(struct hostapd_data *hapd,
+ 
+ 			ap_sta_set_mld(sta, true);
+ 			sta->mld_assoc_link_id = link_id;
++			ap_sta_clear_failed_mld_auth(hapd, sta);
+ 
+ 			/*
+ 			 * Set the MLD address as the station address and the
+@@ -6364,8 +6394,7 @@ static void handle_auth(struct hostapd_data *hapd,
+ 				  hapd->own_addr, ETH_ALEN);
+ 		}
+ 
+-		if (!(sta->flags & WLAN_STA_MFP) || !ap_sta_is_authorized(sta))
+-			ap_sta_free_wpa_sm(hapd, sta);
++		ap_sta_free_wpa_sm(hapd, sta);
+ 	}
+ 
+ 	if (auth_transaction == 1 && auth_alg != WLAN_AUTH_PASN)
+diff --git a/src/ap/ieee802_11_eht.c b/src/ap/ieee802_11_eht.c
+index 8bd2a59..807f487 100644
+--- a/src/ap/ieee802_11_eht.c
++++ b/src/ap/ieee802_11_eht.c
+@@ -1172,19 +1172,16 @@ sae_confirm_skip_fixed_fields(struct hostapd_data *hapd,
+ 	 * on the MLD MAC address.
+ 	 */
+ 	sta = ap_get_sta(hapd, mgmt->sa);
++	if (!sta)
++		sta = ap_get_link_sta(hapd, mgmt->sa);
+ 	if (!sta) {
+ 		wpa_printf(MSG_DEBUG, "SAE: No MLD STA for SAE confirm");
+ 		for (sta = hapd->sta_list; sta; sta = sta->next) {
+-			int link_id = hapd->mld_link_id;
+-
+-			if (!sta->mld_info.mld_sta ||
+-			    sta->mld_info.links[link_id].valid ||
+-			    !ether_addr_equal(
+-				    mgmt->sa,
+-				    sta->mld_info.links[link_id].peer_addr))
++			if (!ap_sta_peer_is_mld(hapd, sta) ||
++			    !ether_addr_equal(mgmt->sa, sta->auth_reply_addr))
+ 				continue;
+ 			wpa_printf(MSG_DEBUG,
+-				   "SAE: Found MLD STA for SAE confirm based on link address");
++				   "SAE: Found MLD STA for SAE confirm based on authentication address");
+ 			break;
+ 		}
+ 		if (!sta)
