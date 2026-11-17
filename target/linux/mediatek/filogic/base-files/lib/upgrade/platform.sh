@@ -159,6 +159,7 @@ platform_do_upgrade() {
 	local board=$(board_name)
 
 	case "$board" in
+	glinet,gl-vb3600be|\
 	glinet,gl-vb7200be)
 		CI_UBIPART="ubi"
 		CI_KERNPART="kernel"
