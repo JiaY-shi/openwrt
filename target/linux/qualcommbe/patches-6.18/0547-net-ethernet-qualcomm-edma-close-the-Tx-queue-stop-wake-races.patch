@@ -40,7 +40,9 @@ when mapping a buffer failed after the descriptors were reserved. With
 the re-check above the ring then has room, so the queue restarted at
 once and the qdisc requeued and retried the skb in a loop. Return
 EDMA_TX_FAIL_DMA_MAP for those failures; edma_port_xmit() frees the skb
-and counts a drop, as for EDMA_TX_FAIL.
+and counts a drop, as for EDMA_TX_FAIL. They no longer count in
+no_desc_avail, which is left to a full ring, and log their own debug
+message.
 
 Observed on GL-BE6500 (IPQ5332, RTL8372N behind the "lan" conduit) with
 txcmpl_4 moved to CPU1: tx_queue_stopped_cpu0 stepped once per onset
@@ -103,7 +105,7 @@ index 218c0e5..d2fc922 100644
  			}
  		}
 diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
-index 8da3540..929dcaa 100644
+index 8da3540..3cc1bfa 100644
 --- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
 +++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
 @@ -177,6 +177,15 @@ void edma_tx_ring_buffers_cleanup(struct edma_txdesc_ring *txdesc_ring)
@@ -155,27 +157,49 @@ index 8da3540..929dcaa 100644
  			dev_dbg(dev, "Waking queue number %d, for interface %s\n",
  				queue_id, txcmpl_ring->napi.dev->name);
  			__netif_tx_lock(nq, cpu_id);
-@@ -770,7 +793,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
- 			++txdesc_stats->no_desc_avail;
- 			u64_stats_update_end(&txdesc_stats->syncp);
+@@ -764,13 +787,10 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 		txdesc = edma_tx_skb_first_desc(port_priv, txdesc_ring, skb,
+ 						&hw_next_to_use, stats, src_vp);
+ 		if (unlikely(!txdesc)) {
+-			netdev_dbg(netdev, "No descriptor available for ring %d\n",
++			netdev_dbg(netdev, "Tx buffer DMA mapping failed for ring %d\n",
+ 				   txdesc_ring->id);
+-			u64_stats_update_begin(&txdesc_stats->syncp);
+-			++txdesc_stats->no_desc_avail;
+-			u64_stats_update_end(&txdesc_stats->syncp);
  			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
 -			return EDMA_TX_FAIL_NO_DESC;
 +			return EDMA_TX_FAIL_DMA_MAP;
  		}
  
  		EDMA_TXDESC_ENDIAN_SET(txdesc);
-@@ -785,7 +808,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
- 			++txdesc_stats->no_desc_avail;
- 			u64_stats_update_end(&txdesc_stats->syncp);
+@@ -779,27 +799,21 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
+ 		txdesc = edma_tx_skb_first_desc(port_priv, txdesc_ring, skb,
+ 						&hw_next_to_use, stats, src_vp);
+ 		if (unlikely(!txdesc)) {
+-			netdev_dbg(netdev, "No non-linear descriptor available for ring %d\n",
++			netdev_dbg(netdev, "Tx buffer DMA mapping failed for ring %d\n",
+ 				   txdesc_ring->id);
+-			u64_stats_update_begin(&txdesc_stats->syncp);
+-			++txdesc_stats->no_desc_avail;
+-			u64_stats_update_end(&txdesc_stats->syncp);
  			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
 -			return EDMA_TX_FAIL_NO_DESC;
 +			return EDMA_TX_FAIL_DMA_MAP;
  		}
  
  		if (unlikely(edma_tx_skb_sg_fill_desc(txdesc_ring, &txdesc, skb,
-@@ -799,7 +822,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
- 			++txdesc_stats->no_desc_avail;
- 			u64_stats_update_end(&txdesc_stats->syncp);
+ 						      &hw_next_to_use, stats,
+ 						      &num_desc_filled))) {
+-			netdev_dbg(netdev, "No descriptor available for ring %d\n",
+-					   txdesc_ring->id);
++			netdev_dbg(netdev, "Tx buffer DMA mapping failed for ring %d\n",
++				   txdesc_ring->id);
+ 			edma_tx_unmap_range(txdesc_ring, start_idx,
+ 					    hw_next_to_use);
+-			u64_stats_update_begin(&txdesc_stats->syncp);
+-			++txdesc_stats->no_desc_avail;
+-			u64_stats_update_end(&txdesc_stats->syncp);
  			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
 -			return EDMA_TX_FAIL_NO_DESC;
 +			return EDMA_TX_FAIL_DMA_MAP;
