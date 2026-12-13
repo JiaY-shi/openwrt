@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: dt-bindings: crypto: safexcel: describe Qualcomm IPQ5332 EIP196
+
+The IPQ5332 integration has two clocks and four lookaside ring IRQs.
+The DMA port is non-coherent.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/Documentation/devicetree/bindings/crypto/inside-secure,safexcel.yaml b/Documentation/devicetree/bindings/crypto/inside-secure,safexcel.yaml
+index 343e2d0..99fd197 100644
+--- a/Documentation/devicetree/bindings/crypto/inside-secure,safexcel.yaml
++++ b/Documentation/devicetree/bindings/crypto/inside-secure,safexcel.yaml
+@@ -15,6 +15,7 @@ properties:
+       - const: inside-secure,safexcel-eip197b
+       - const: inside-secure,safexcel-eip197d
+       - const: inside-secure,safexcel-eip97ies
++      - const: qcom,ipq5332-eip196
+       - const: inside-secure,safexcel-eip197
+         description: Equivalent of inside-secure,safexcel-eip197b
+         deprecated: true
+@@ -26,9 +27,11 @@ properties:
+     maxItems: 1
+ 
+   interrupts:
++    minItems: 1
+     maxItems: 6
+ 
+   interrupt-names:
++    minItems: 1
+     items:
+       - const: ring0
+       - const: ring1
+@@ -66,6 +69,24 @@ allOf:
+       required:
+         - clock-names
+ 
++  - if:
++      properties:
++        compatible:
++          const: qcom,ipq5332-eip196
++    then:
++      properties:
++        interrupts:
++          minItems: 4
++          maxItems: 4
++        interrupt-names:
++          minItems: 4
++          maxItems: 4
++        clocks:
++          minItems: 2
++        dma-coherent: false
++      required:
++        - clocks
++
+ additionalProperties: false
+ 
+ examples:

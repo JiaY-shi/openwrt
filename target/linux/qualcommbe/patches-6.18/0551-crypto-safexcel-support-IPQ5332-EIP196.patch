@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel: support Qualcomm IPQ5332 EIP196
+
+Describe the non-coherent 32-bit lookaside accelerator with a hardware
+profile for the DMA, packet engine and context cache configuration.
+Use the existing DMA API and Crypto API paths.
+
+Link: https://git.codelinaro.org/clo/qsdk/oss/lklm/nss-eip/-/tree/fa301996fc6718cc170b268ec9efac38b15999be/driver/eip196
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/Kconfig b/drivers/crypto/Kconfig
+--- a/drivers/crypto/Kconfig
++++ b/drivers/crypto/Kconfig
+@@ -795,8 +795,8 @@
+ 	select CRYPTO_CHACHA20POLY1305
+ 	select CRYPTO_SHA3
+ 	help
+-	  This driver interfaces with the SafeXcel EIP-97 and EIP-197 cryptographic
+-	  engines designed by Inside Secure. It currently accelerates DES, 3DES and
++	  This driver interfaces with the SafeXcel EIP-97, EIP-196 and EIP-197
++	  cryptographic engines designed by Inside Secure. It accelerates DES, 3DES and
+ 	  AES block ciphers in ECB and CBC mode, as well as SHA1, SHA224, SHA256,
+ 	  SHA384 and SHA512 hash algorithms for both basic hash and HMAC.
+ 	  Additionally, it accelerates combined AES-CBC/HMAC-SHA AEAD operations.
+diff --git a/drivers/crypto/inside-secure/safexcel.c b/drivers/crypto/inside-secure/safexcel.c
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -11,6 +11,7 @@
+ #include <linux/dmapool.h>
+ #include <linux/firmware.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of_platform.h>
+ #include <linux/of_irq.h>
+@@ -481,6 +482,7 @@
+ 
+ static int safexcel_hw_setup_cdesc_rings(struct safexcel_crypto_priv *priv)
+ {
++	const struct safexcel_hw_profile *hw = priv->data->hw;
+ 	u32 cd_size_rnd, val;
+ 	int i, cd_fetch_cnt;
+ 
+@@ -523,8 +525,9 @@
+ 		       EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_CFG);
+ 
+ 		/* Configure DMA tx control */
+-		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
++		val = hw ? hw->descriptor_dma_config :
++			   EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS) |
++			   EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+ 		writel(val, EIP197_HIA_CDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+ 
+ 		/* clear any pending interrupt */
+@@ -537,6 +540,7 @@
+ 
+ static int safexcel_hw_setup_rdesc_rings(struct safexcel_crypto_priv *priv)
+ {
++	const struct safexcel_hw_profile *hw = priv->data->hw;
+ 	u32 rd_size_rnd, val;
+ 	int i, rd_fetch_cnt;
+ 
+@@ -572,8 +576,9 @@
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_CFG);
+ 
+ 		/* Configure DMA tx control */
+-		val = EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS);
+-		val |= EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
++		val = hw ? hw->descriptor_dma_config :
++			   EIP197_HIA_xDR_CFG_WR_CACHE(WR_CACHE_3BITS) |
++			   EIP197_HIA_xDR_CFG_RD_CACHE(RD_CACHE_3BITS);
+ 		val |= EIP197_HIA_xDR_WR_RES_BUF | EIP197_HIA_xDR_WR_CTRL_BUF;
+ 		writel(val,
+ 		       EIP197_HIA_RDR(priv, i) + EIP197_HIA_xDR_DMA_CFG);
+@@ -593,8 +598,10 @@
+ 
+ static int safexcel_hw_init(struct safexcel_crypto_priv *priv)
+ {
++	const struct safexcel_hw_profile *hw = priv->data->hw;
++	int ipbuflo = hw ? hw->input_buffer_min : 6;
++	int i, ret, pe, opbuflo, opbufhi;
+ 	u32 val;
+-	int i, ret, pe, opbuflo, opbufhi;
+ 
+ 	dev_dbg(priv->dev, "HW init: using %d pipe(s) and %d ring(s)\n",
+ 		priv->config.pes, priv->config.rings);
+@@ -603,16 +610,20 @@
+ 	 * For EIP197's only set maximum number of TX commands to 2^5 = 32
+ 	 * Skip for the EIP97 as it does not have this field.
+ 	 */
+-	if (priv->flags & SAFEXCEL_HW_EIP197) {
++	if (hw) {
++		writel(hw->hia_axi_config,
++		       EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
++	} else if (priv->flags & SAFEXCEL_HW_EIP197) {
+ 		val = readl(EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+ 		val |= EIP197_MST_CTRL_TX_MAX_CMD(5);
+ 		writel(val, EIP197_HIA_AIC(priv) + EIP197_HIA_MST_CTRL);
+ 	}
+ 
+ 	/* Configure wr/rd cache values */
+-	writel(EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
+-	       EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS),
+-	       EIP197_HIA_GEN_CFG(priv) + EIP197_MST_CTRL);
++	val = hw ? hw->axi_master_config :
++		   EIP197_MST_CTRL_RD_CACHE(RD_CACHE_4BITS) |
++		   EIP197_MST_CTRL_WD_CACHE(WR_CACHE_4BITS);
++	writel(val, EIP197_HIA_GEN_CFG(priv) + EIP197_MST_CTRL);
+ 
+ 	/* Interrupts reset */
+ 
+@@ -643,16 +654,17 @@
+ 		       EIP197_HIA_DxE_CFG_MAX_CTRL_SIZE(7);
+ 		val |= EIP197_HIA_DxE_CFG_DATA_CACHE_CTRL(RD_CACHE_3BITS);
+ 		val |= EIP197_HIA_DxE_CFG_CTRL_CACHE_CTRL(RD_CACHE_3BITS);
+-		writel(val, EIP197_HIA_DFE(priv) + EIP197_HIA_DFE_CFG(pe));
++		writel(hw ? hw->dfe_config : val,
++		       EIP197_HIA_DFE(priv) + EIP197_HIA_DFE_CFG(pe));
+ 
+ 		/* Leave the DFE threads reset state */
+ 		writel(0, EIP197_HIA_DFE_THR(priv) + EIP197_HIA_DFE_THR_CTRL(pe));
+ 
+ 		/* Configure the processing engine thresholds */
+-		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
++		writel(EIP197_PE_IN_xBUF_THRES_MIN(ipbuflo) |
+ 		       EIP197_PE_IN_xBUF_THRES_MAX(9),
+ 		       EIP197_PE(priv) + EIP197_PE_IN_DBUF_THRES(pe));
+-		writel(EIP197_PE_IN_xBUF_THRES_MIN(6) |
++		writel(EIP197_PE_IN_xBUF_THRES_MIN(ipbuflo) |
+ 		       EIP197_PE_IN_xBUF_THRES_MAX(7),
+ 		       EIP197_PE(priv) + EIP197_PE_IN_TBUF_THRES(pe));
+ 
+@@ -669,9 +681,13 @@
+ 		       EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
+ 
+ 		/* Wait for all DSE threads to complete */
+-		while ((readl(EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_STAT(pe)) &
+-			GENMASK(15, 12)) != GENMASK(15, 12))
+-			;
++		ret = readl_poll_timeout(EIP197_HIA_DSE_THR(priv) +
++					 EIP197_HIA_DSE_THR_STAT(pe), val,
++					 (val & GENMASK(15, 12)) == GENMASK(15, 12),
++					 10, 100000);
++		if (ret)
++			return dev_err_probe(priv->dev, ret,
++					     "DSE reset timed out\n");
+ 
+ 		/* DMA transfer size to use */
+ 		if (priv->hwconfig.hwnumpes > 4) {
+@@ -691,7 +707,8 @@
+ 		 */
+ 		if (priv->flags & SAFEXCEL_HW_EIP197)
+ 			val |= EIP197_HIA_DSE_CFG_EN_SINGLE_WR;
+-		writel(val, EIP197_HIA_DSE(priv) + EIP197_HIA_DSE_CFG(pe));
++		writel(hw ? hw->dse_config : val,
++		       EIP197_HIA_DSE(priv) + EIP197_HIA_DSE_CFG(pe));
+ 
+ 		/* Leave the DSE threads reset state */
+ 		writel(0, EIP197_HIA_DSE_THR(priv) + EIP197_HIA_DSE_THR_CTRL(pe));
+@@ -779,10 +796,25 @@
+ 	writel(GENMASK(30, 20), EIP197_HIA_AIC_G(priv) + EIP197_HIA_AIC_G_ACK);
+ 
+ 	if (priv->flags & EIP197_SIMPLE_TRC) {
++		u32 large_words = EIP197_CS_TRC_REC_WC;
++		u32 small_words = EIP197_CS_TRC_REC_WC;
++
++		if (hw && hw->small_record_words) {
++			large_words = hw->large_record_words;
++			small_words = hw->small_record_words;
++			writel(hw->trc_ram_config,
++			       priv->base + EIP197_CS_RAM_CTRL);
++		}
+ 		writel(EIP197_STRC_CONFIG_INIT |
+-		       EIP197_STRC_CONFIG_LARGE_REC(EIP197_CS_TRC_REC_WC) |
+-		       EIP197_STRC_CONFIG_SMALL_REC(EIP197_CS_TRC_REC_WC),
++		       EIP197_STRC_CONFIG_LARGE_REC(large_words) |
++		       EIP197_STRC_CONFIG_SMALL_REC(small_words),
+ 		       priv->base + EIP197_STRC_CONFIG);
++		if (hw && hw->flow_lookup_config) {
++			writel(hw->flow_lookup_config,
++			       priv->base + EIP197_FLUE_CONFIG(0));
++			for (i = 0; i < 3; i++)
++				writel(0, priv->base + EIP197_FLUE_IFC_LUT(i));
++		}
+ 		writel(EIP197_PE_EIP96_TOKEN_CTRL2_CTX_DONE,
+ 		       EIP197_PE(priv) + EIP197_PE_EIP96_TOKEN_CTRL2(0));
+ 	} else if (priv->flags & SAFEXCEL_HW_EIP197) {
+@@ -1394,13 +1426,20 @@
+ 				  struct safexcel_crypto_priv *priv,
+ 				  int is_pci_dev)
+ {
++	const struct safexcel_hw_profile *hw = priv->data->hw;
+ 	struct device *dev = priv->dev;
+ 	u32 peid, version, mask, val, hiaopt, hwopt, peopt;
++	size_t context_size = sizeof(struct safexcel_context_record);
++	size_t context_align = 1;
+ 	int i, ret, hwctg;
+ 
++	if (hw) {
++		context_size = max(context_size,
++				   hw->large_record_words * sizeof(u32));
++		context_align = hw->context_align;
++	}
+ 	priv->context_pool = dmam_pool_create("safexcel-context", dev,
+-					      sizeof(struct safexcel_context_record),
+-					      1, 0);
++					      context_size, context_align, 0);
+ 	if (!priv->context_pool)
+ 		return -ENOMEM;
+ 
+@@ -1409,7 +1448,10 @@
+ 	 * For the EIP197, this is guaranteed to NOT return any of the test
+ 	 * values
+ 	 */
+-	version = readl(priv->base + EIP97_HIA_AIC_BASE + EIP197_HIA_VERSION);
++	version = 0;
++	if (!hw || !hw->lookaside_only)
++		version = readl(priv->base + EIP97_HIA_AIC_BASE +
++				EIP197_HIA_VERSION);
+ 
+ 	mask = 0;  /* do not swap */
+ 	if (EIP197_REG_LO16(version) == EIP197_HIA_VERSION_LE) {
+@@ -1456,7 +1498,8 @@
+ 	 * the offsets setup, *really* probe for the EIP97/EIP197.
+ 	 */
+ 	version = readl(EIP197_GLOBAL(priv) + EIP197_VERSION);
+-	if (((priv->flags & SAFEXCEL_HW_EIP197) &&
++	if ((hw && EIP197_REG_LO16(version) != hw->engine_id) ||
++	    ((priv->flags & SAFEXCEL_HW_EIP197) &&
+ 	     (EIP197_REG_LO16(version) != EIP197_VERSION_LE) &&
+ 	     (EIP197_REG_LO16(version) != EIP196_VERSION_LE)) ||
+ 	    ((!(priv->flags & SAFEXCEL_HW_EIP197) &&
+@@ -1514,7 +1557,7 @@
+ 					    EIP197_N_RINGS_MASK;
+ 		if (hiaopt & EIP197_HIA_OPT_HAS_PE_ARB)
+ 			priv->flags |= EIP197_PE_ARB;
+-		if (EIP206_OPT_ICE_TYPE(peopt) == 1) {
++		if ((!hw || !hw->lookaside_only) && EIP206_OPT_ICE_TYPE(peopt) == 1) {
+ 			priv->flags |= EIP197_ICE;
+ 			/* Detect ICE EIP207 class. engine and version */
+ 			version = readl(EIP197_PE(priv) +
+@@ -1526,7 +1569,7 @@
+ 			}
+ 			priv->hwconfig.icever = EIP197_VERSION_MASK(version);
+ 		}
+-		if (EIP206_OPT_OCE_TYPE(peopt) == 1) {
++		if ((!hw || !hw->lookaside_only) && EIP206_OPT_OCE_TYPE(peopt) == 1) {
+ 			priv->flags |= EIP197_OCE;
+ 			/* Detect EIP96PP packet stream editor and version */
+ 			version = readl(EIP197_PE(priv) + EIP197_PE_PSE_VERSION(0));
+@@ -1546,7 +1589,7 @@
+ 			priv->hwconfig.ocever = EIP197_VERSION_MASK(version);
+ 		}
+ 		/* If not a full TRC, then assume simple TRC */
+-		if (!(hwopt & EIP197_OPT_HAS_TRC))
++		if ((hw && hw->small_record_words) || !(hwopt & EIP197_OPT_HAS_TRC))
+ 			priv->flags |= EIP197_SIMPLE_TRC;
+ 		/* EIP197 always has SOME form of TRC */
+ 		priv->flags |= EIP197_TRC_CACHE;
+@@ -1592,6 +1635,9 @@
+ 		 priv->hwconfig.ocever, priv->hwconfig.psever);
+ 
+ 	safexcel_configure(priv);
++	if (!priv->config.pes || !priv->config.rings)
++		return dev_err_probe(dev, -ENODEV,
++				     "No usable processing engine or DMA ring\n");
+ 
+ 	if (IS_ENABLED(CONFIG_PCI) && priv->data->version == EIP197_DEVBRD) {
+ 		/*
+@@ -1744,7 +1790,7 @@
+ 		return -ENOMEM;
+ 
+ 	priv->dev = dev;
+-	priv->data = (struct safexcel_priv_data *)of_device_get_match_data(dev);
++	priv->data = of_device_get_match_data(dev);
+ 
+ 	platform_set_drvdata(pdev, priv);
+ 
+@@ -1782,7 +1828,8 @@
+ 		}
+ 	}
+ 
+-	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
++	ret = dma_set_mask_and_coherent(dev,
++			DMA_BIT_MASK(priv->data->hw ? priv->data->hw->dma_bits : 64));
+ 	if (ret)
+ 		goto err_reg_clk;
+ 
+@@ -1838,7 +1885,36 @@
+ 	.fw_little_endian = true,
+ };
+ 
++/* Non-coherent, 32-bit EIP196 integration described by QSDK. */
++static const struct safexcel_hw_profile ipq5332_hw = {
++	.hia_axi_config = 0xfe000033,
++	.axi_master_config = EIP197_MST_CTRL_RD_CACHE(2) |
++			     EIP197_MST_CTRL_WD_CACHE(2),
++	.descriptor_dma_config = EIP197_HIA_xDR_CFG_WR_CACHE(1) |
++				 EIP197_HIA_xDR_CFG_RD_CACHE(1),
++	.dfe_config = 0xa7150915,
++	.dse_config = 0xa0008817,
++	.trc_ram_config = EIP196_SIMPLE_TRC_ENABLE,
++	.flow_lookup_config = EIP196_FLUE_CONFIG_ENABLE,
++	.engine_id = EIP196_VERSION_LE,
++	.input_buffer_min = 5,
++	.small_record_words = 46,
++	.large_record_words = 53,
++	.context_align = 64,
++	.dma_bits = 32,
++	.lookaside_only = true,
++};
++
++static const struct safexcel_priv_data eip196_ipq5332_data = {
++	.version = EIP196_PLATFORM,
++	.hw = &ipq5332_hw,
++};
++
+ static const struct of_device_id safexcel_of_match_table[] = {
++	{
++		.compatible = "qcom,ipq5332-eip196",
++		.data = &eip196_ipq5332_data,
++	},
+ 	{
+ 		.compatible = "inside-secure,safexcel-eip97ies",
+ 		.data = &eip97ies_mrvl_data,
+@@ -1898,7 +1974,7 @@
+ 		return -ENOMEM;
+ 
+ 	priv->dev = dev;
+-	priv->data = (struct safexcel_priv_data *)ent->driver_data;
++	priv->data = (const struct safexcel_priv_data *)ent->driver_data;
+ 
+ 	pci_set_drvdata(pdev, priv);
+ 
+@@ -2032,7 +2108,7 @@
+ MODULE_AUTHOR("Antoine Tenart <antoine.tenart@free-electrons.com>");
+ MODULE_AUTHOR("Ofer Heifetz <oferh@marvell.com>");
+ MODULE_AUTHOR("Igal Liberman <igall@marvell.com>");
+-MODULE_DESCRIPTION("Support for SafeXcel cryptographic engines: EIP97 & EIP197");
++MODULE_DESCRIPTION("SafeXcel EIP-97/EIP-19x cryptographic accelerator");
+ MODULE_LICENSE("GPL v2");
+ MODULE_IMPORT_NS("CRYPTO_INTERNAL");
+ 
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -371,6 +371,7 @@
+ 
+ /* EIP197_FLUE_CONFIG */
+ #define EIP197_FLUE_CONFIG_MAGIC		0xc7000004
++#define EIP196_FLUE_CONFIG_ENABLE		(BIT(31) | BIT(30))
+ 
+ /* Context Control */
+ struct safexcel_context_record {
+@@ -461,6 +462,7 @@
+ #define EIP197_COUNTER_BLOCK_SIZE		64
+ 
+ /* EIP197_CS_RAM_CTRL */
++#define EIP196_SIMPLE_TRC_ENABLE		BIT(8)
+ #define EIP197_TRC_ENABLE_0			BIT(4)
+ #define EIP197_TRC_ENABLE_1			BIT(5)
+ #define EIP197_TRC_ENABLE_2			BIT(6)
+@@ -732,11 +734,30 @@
+ 	EIP197D_MRVL,
+ 	EIP197_DEVBRD,
+ 	EIP197C_MXL,
++	EIP196_PLATFORM,
++};
++
++struct safexcel_hw_profile {
++	u32 hia_axi_config;
++	u32 axi_master_config;
++	u32 descriptor_dma_config;
++	u32 dfe_config;
++	u32 dse_config;
++	u32 trc_ram_config;
++	u32 flow_lookup_config;
++	u16 engine_id;
++	u8 input_buffer_min;
++	u8 small_record_words;
++	u8 large_record_words;
++	u8 context_align;
++	u8 dma_bits;
++	bool lookaside_only;
+ };
+ 
+ struct safexcel_priv_data {
+ 	enum safexcel_eip_version version;
+ 	bool fw_little_endian;
++	const struct safexcel_hw_profile *hw;
+ };
+ 
+ /* Priority we use for advertising our algorithms */
+@@ -821,7 +842,7 @@
+ 	struct clk *reg_clk;
+ 	struct safexcel_config config;
+ 
+-	struct safexcel_priv_data *data;
++	const struct safexcel_priv_data *data;
+ 	struct safexcel_register_offsets offsets;
+ 	struct safexcel_hwconfig hwconfig;
+ 	u32 flags;

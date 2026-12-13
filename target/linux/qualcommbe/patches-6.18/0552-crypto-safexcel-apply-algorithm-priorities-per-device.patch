@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel: apply algorithm priorities per device
+
+Use per-device copies of the algorithm templates so hardware profiles
+can override priorities without changing registrations on other devices.
+
+Prefer the ARM SHA2 implementation for SHA-224 and SHA-256 on IPQ5332,
+where its throughput exceeds the lookaside engine. The accelerator
+remains selectable by its driver names.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel.c b/drivers/crypto/inside-secure/safexcel.c
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -1216,7 +1216,7 @@
+ 	return irq;
+ }
+ 
+-static struct safexcel_alg_template *safexcel_algs[] = {
++static const struct safexcel_alg_template *const safexcel_algs[] = {
+ 	&safexcel_alg_ecb_des,
+ 	&safexcel_alg_cbc_des,
+ 	&safexcel_alg_ecb_des3_ede,
+@@ -1291,69 +1291,66 @@
+ 	&safexcel_alg_rfc4309_ccm,
+ };
+ 
++static void safexcel_unregister_algorithms(struct safexcel_crypto_priv *priv)
++{
++	while (priv->num_registered_algs) {
++		struct safexcel_alg_template *alg =
++			&priv->registered_algs[--priv->num_registered_algs];
++
++		if (alg->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
++			crypto_unregister_skcipher(&alg->alg.skcipher);
++		else if (alg->type == SAFEXCEL_ALG_TYPE_AEAD)
++			crypto_unregister_aead(&alg->alg.aead);
++		else
++			crypto_unregister_ahash(&alg->alg.ahash);
++	}
++}
++
+ static int safexcel_register_algorithms(struct safexcel_crypto_priv *priv)
+ {
+-	int i, j, ret = 0;
++	const struct safexcel_hw_profile *hw = priv->data->hw;
++	unsigned int i;
++	int ret;
++
++	priv->registered_algs = devm_kcalloc(priv->dev, ARRAY_SIZE(safexcel_algs),
++					    sizeof(*priv->registered_algs),
++					    GFP_KERNEL);
++	if (!priv->registered_algs)
++		return -ENOMEM;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(safexcel_algs); i++) {
+-		safexcel_algs[i]->priv = priv;
+-
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[i]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[i]->algo_mask)
+-			/* No, so don't register this ciphersuite */
++		const struct safexcel_alg_template *template = safexcel_algs[i];
++		struct safexcel_alg_template *alg =
++			&priv->registered_algs[priv->num_registered_algs];
++
++		if ((template->algo_mask & priv->hwconfig.algo_flags) !=
++		    template->algo_mask)
+ 			continue;
+ 
+-		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+-			ret = crypto_register_skcipher(&safexcel_algs[i]->alg.skcipher);
+-		else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD)
+-			ret = crypto_register_aead(&safexcel_algs[i]->alg.aead);
+-		else
+-			ret = crypto_register_ahash(&safexcel_algs[i]->alg.ahash);
+-
+-		if (ret)
+-			goto fail;
++		*alg = *template;
++		alg->priv = priv;
++
++		if (alg->type == SAFEXCEL_ALG_TYPE_SKCIPHER) {
++			ret = crypto_register_skcipher(&alg->alg.skcipher);
++		} else if (alg->type == SAFEXCEL_ALG_TYPE_AEAD) {
++			ret = crypto_register_aead(&alg->alg.aead);
++		} else {
++			if (hw && hw->sha2_256_priority &&
++			    alg->algo_mask == SAFEXCEL_ALG_SHA2_256)
++				alg->alg.ahash.halg.base.cra_priority =
++					hw->sha2_256_priority;
++			ret = crypto_register_ahash(&alg->alg.ahash);
++		}
++
++		if (ret) {
++			safexcel_unregister_algorithms(priv);
++			return ret;
++		}
++
++		priv->num_registered_algs++;
+ 	}
+ 
+ 	return 0;
+-
+-fail:
+-	for (j = 0; j < i; j++) {
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[j]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[j]->algo_mask)
+-			/* No, so don't unregister this ciphersuite */
+-			continue;
+-
+-		if (safexcel_algs[j]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+-			crypto_unregister_skcipher(&safexcel_algs[j]->alg.skcipher);
+-		else if (safexcel_algs[j]->type == SAFEXCEL_ALG_TYPE_AEAD)
+-			crypto_unregister_aead(&safexcel_algs[j]->alg.aead);
+-		else
+-			crypto_unregister_ahash(&safexcel_algs[j]->alg.ahash);
+-	}
+-
+-	return ret;
+-}
+-
+-static void safexcel_unregister_algorithms(struct safexcel_crypto_priv *priv)
+-{
+-	int i;
+-
+-	for (i = 0; i < ARRAY_SIZE(safexcel_algs); i++) {
+-		/* Do we have all required base algorithms available? */
+-		if ((safexcel_algs[i]->algo_mask & priv->hwconfig.algo_flags) !=
+-		    safexcel_algs[i]->algo_mask)
+-			/* No, so don't unregister this ciphersuite */
+-			continue;
+-
+-		if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_SKCIPHER)
+-			crypto_unregister_skcipher(&safexcel_algs[i]->alg.skcipher);
+-		else if (safexcel_algs[i]->type == SAFEXCEL_ALG_TYPE_AEAD)
+-			crypto_unregister_aead(&safexcel_algs[i]->alg.aead);
+-		else
+-			crypto_unregister_ahash(&safexcel_algs[i]->alg.ahash);
+-	}
+ }
+ 
+ static void safexcel_configure(struct safexcel_crypto_priv *priv)
+@@ -1897,6 +1894,8 @@
+ 	.trc_ram_config = EIP196_SIMPLE_TRC_ENABLE,
+ 	.flow_lookup_config = EIP196_FLUE_CONFIG_ENABLE,
+ 	.engine_id = EIP196_VERSION_LE,
++	/* Keep SHA-224/256 and their HMACs behind the ARM SHA2 library. */
++	.sha2_256_priority = SAFEXCEL_CRA_PRIORITY - 1,
+ 	.input_buffer_min = 5,
+ 	.small_record_words = 46,
+ 	.large_record_words = 53,
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -746,6 +746,7 @@
+ 	u32 trc_ram_config;
+ 	u32 flow_lookup_config;
+ 	u16 engine_id;
++	u16 sha2_256_priority;
+ 	u8 input_buffer_min;
+ 	u8 small_record_words;
+ 	u8 large_record_words;
+@@ -843,6 +844,8 @@
+ 	struct safexcel_config config;
+ 
+ 	const struct safexcel_priv_data *data;
++	struct safexcel_alg_template *registered_algs;
++	unsigned int num_registered_algs;
+ 	struct safexcel_register_offsets offsets;
+ 	struct safexcel_hwconfig hwconfig;
+ 	u32 flags;
