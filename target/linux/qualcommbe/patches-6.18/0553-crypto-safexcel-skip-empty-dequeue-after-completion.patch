@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel: skip empty dequeue after completion
+
+A producer already schedules dequeue work when submitting a request.
+Avoid another wakeup on completion when there is no queue to service.
+Track an active dequeuer under the queue lock so the completion handler
+can still reschedule a request that is about to be held back.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel.c b/drivers/crypto/inside-secure/safexcel.c
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -1107,8 +1107,17 @@
+ {
+ 	struct safexcel_work_data *data =
+ 			container_of(work, struct safexcel_work_data, work);
++	struct safexcel_ring *ring = &data->priv->ring[data->ring];
++
++	spin_lock_bh(&ring->queue_lock);
++	ring->dequeuing = true;
++	spin_unlock_bh(&ring->queue_lock);
+ 
+ 	safexcel_dequeue(data->priv, data->ring);
++
++	spin_lock_bh(&ring->queue_lock);
++	ring->dequeuing = false;
++	spin_unlock_bh(&ring->queue_lock);
+ }
+ 
+ struct safexcel_ring_irq_data {
+@@ -1157,12 +1166,22 @@
+ {
+ 	struct safexcel_ring_irq_data *irq_data = data;
+ 	struct safexcel_crypto_priv *priv = irq_data->priv;
+-	int ring = irq_data->ring;
+-
+-	safexcel_handle_result_descriptor(priv, ring);
+-
+-	queue_work(priv->ring[ring].workqueue,
+-		   &priv->ring[ring].work_data.work);
++	int ring_id = irq_data->ring;
++	struct safexcel_ring *ring = &priv->ring[ring_id];
++	bool pending;
++
++	safexcel_handle_result_descriptor(priv, ring_id);
++
++	/*
++	 * Producers schedule work when adding requests. Retry requests
++	 * held back by a full ring, including a worker that is still
++	 * processing one and has not yet stored it in ring->req.
++	 */
++	spin_lock_bh(&ring->queue_lock);
++	pending = ring->dequeuing || ring->req || crypto_queue_len(&ring->queue);
++	spin_unlock_bh(&ring->queue_lock);
++	if (pending)
++		queue_work(ring->workqueue, &ring->work_data.work);
+ 
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -709,6 +709,7 @@
+ 	/* queue */
+ 	struct crypto_queue queue;
+ 	spinlock_t queue_lock;
++	bool dequeuing;
+ 
+ 	/* Number of requests in the engine. */
+ 	int requests;

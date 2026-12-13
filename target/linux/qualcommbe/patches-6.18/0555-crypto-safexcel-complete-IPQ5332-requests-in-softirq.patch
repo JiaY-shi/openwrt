@@ -1,0 +1,331 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel - complete IPQ5332 requests in softirq
+
+The IPQ5332 uses dedicated level-triggered interrupts for the result
+rings. Mask the result interrupt while a bottom-half work item reaps
+the completed requests, avoiding a separate interrupt thread wakeup.
+
+Limit each bottom-half invocation to one batch when the packet counter
+saturates. Keep the existing submission workqueue so that requests can
+still be submitted in batches.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel.c b/drivers/crypto/inside-secure/safexcel.c
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -1040,13 +1040,13 @@
+ 	return ret;
+ }
+ 
+-static inline void safexcel_handle_result_descriptor(struct safexcel_crypto_priv *priv,
+-						     int ring)
++static bool safexcel_handle_result_descriptor(struct safexcel_crypto_priv *priv,
++					      int ring, bool softirq)
+ {
+ 	struct crypto_async_request *req;
+ 	struct safexcel_context *ctx;
+ 	int ret, i, nreq, ndesc, tot_descs, handled = 0;
+-	bool should_complete;
++	bool should_complete, more = false;
+ 
+ handle_results:
+ 	tot_descs = 0;
+@@ -1070,9 +1070,11 @@
+ 		}
+ 
+ 		if (should_complete) {
+-			local_bh_disable();
++			if (!softirq)
++				local_bh_disable();
+ 			crypto_request_complete(req, ret);
+-			local_bh_enable();
++			if (!softirq)
++				local_bh_enable();
+ 		}
+ 
+ 		tot_descs += ndesc;
+@@ -1085,11 +1087,15 @@
+ 		       (tot_descs * priv->config.rd_offset),
+ 		       EIP197_HIA_RDR(priv, ring) + EIP197_HIA_xDR_PROC_COUNT);
+ 
+-	/* If the number of requests overflowed the counter, try to proceed more
+-	 * requests.
++	/*
++	 * The counter saturates. In softirq context process one batch per
++	 * invocation and keep the interrupt masked while draining the rest.
+ 	 */
+-	if (nreq == EIP197_xDR_PROC_xD_PKT_MASK)
+-		goto handle_results;
++	if (nreq == EIP197_xDR_PROC_xD_PKT_MASK) {
++		if (!softirq)
++			goto handle_results;
++		more = i == nreq;
++	}
+ 
+ requests_left:
+ 	spin_lock_bh(&priv->ring[ring].lock);
+@@ -1101,6 +1107,8 @@
+ 		priv->ring[ring].busy = false;
+ 
+ 	spin_unlock_bh(&priv->ring[ring].lock);
++
++	return more;
+ }
+ 
+ static void safexcel_dequeue_work(struct work_struct *work)
+@@ -1120,16 +1128,18 @@
+ 	spin_unlock_bh(&ring->queue_lock);
+ }
+ 
+-struct safexcel_ring_irq_data {
+-	struct safexcel_crypto_priv *priv;
+-	int ring;
+-};
++static bool safexcel_softirq_completion(struct safexcel_crypto_priv *priv)
++{
++	return priv->data->hw && priv->data->hw->softirq_completion;
++}
+ 
+ static irqreturn_t safexcel_irq_ring(int irq, void *data)
+ {
+-	struct safexcel_ring_irq_data *irq_data = data;
++	struct safexcel_work_data *irq_data = data;
+ 	struct safexcel_crypto_priv *priv = irq_data->priv;
+-	int ring = irq_data->ring, rc = IRQ_NONE;
++	int ring = irq_data->ring;
++	irqreturn_t rc = IRQ_NONE;
++	bool softirq = safexcel_softirq_completion(priv);
+ 	u32 status, stat;
+ 
+ 	status = readl(EIP197_HIA_AIC_R(priv) + EIP197_HIA_AIC_R_ENABLED_STAT(ring));
+@@ -1148,7 +1158,11 @@
+ 			 */
+ 			dev_err(priv->dev, "RDR: fatal error.\n");
+ 		} else if (likely(stat & EIP197_xDR_THRESH)) {
+-			rc = IRQ_WAKE_THREAD;
++			if (softirq)
++				writel(EIP197_RDR_IRQ(ring),
++				       EIP197_HIA_AIC_R(priv) +
++				       EIP197_HIA_AIC_R_ENABLE_CLR(ring));
++			rc = softirq ? IRQ_HANDLED : IRQ_WAKE_THREAD;
+ 		}
+ 
+ 		/* ACK the interrupts */
+@@ -1159,18 +1173,19 @@
+ 	/* ACK the interrupts */
+ 	writel(status, EIP197_HIA_AIC_R(priv) + EIP197_HIA_AIC_R_ACK(ring));
+ 
++	if (rc == IRQ_HANDLED)
++		queue_work(system_bh_wq, &irq_data->complete_work);
++
+ 	return rc;
+ }
+ 
+-static irqreturn_t safexcel_irq_ring_thread(int irq, void *data)
++static bool safexcel_complete_ring(struct safexcel_crypto_priv *priv,
++				   int ring_id, bool softirq)
+ {
+-	struct safexcel_ring_irq_data *irq_data = data;
+-	struct safexcel_crypto_priv *priv = irq_data->priv;
+-	int ring_id = irq_data->ring;
+ 	struct safexcel_ring *ring = &priv->ring[ring_id];
+-	bool pending;
++	bool more, pending;
+ 
+-	safexcel_handle_result_descriptor(priv, ring_id);
++	more = safexcel_handle_result_descriptor(priv, ring_id, softirq);
+ 
+ 	/*
+ 	 * Producers schedule work when adding requests. Retry requests
+@@ -1183,16 +1198,51 @@
+ 	if (pending)
+ 		queue_work(ring->workqueue, &ring->work_data.work);
+ 
++	return more;
++}
++
++static irqreturn_t safexcel_irq_ring_thread(int irq, void *data)
++{
++	struct safexcel_work_data *irq_data = data;
++
++	safexcel_complete_ring(irq_data->priv, irq_data->ring, false);
+ 	return IRQ_HANDLED;
+ }
+ 
++static void safexcel_complete_work(struct work_struct *work)
++{
++	struct safexcel_work_data *data =
++		container_of(work, struct safexcel_work_data, complete_work);
++	struct safexcel_crypto_priv *priv = data->priv;
++	int ring = data->ring;
++
++	if (safexcel_complete_ring(priv, ring, true)) {
++		queue_work(system_bh_wq, work);
++		return;
++	}
++
++	writel(EIP197_RDR_IRQ(ring),
++	       EIP197_HIA_AIC_R(priv) + EIP197_HIA_AIC_R_ENABLE_CTRL(ring));
++}
++
++static void safexcel_stop_completion(struct safexcel_crypto_priv *priv, int ring)
++{
++	struct safexcel_ring *r = &priv->ring[ring];
++
++	if (!safexcel_softirq_completion(priv) || !r->irq)
++		return;
++
++	irq_update_affinity_hint(r->irq, NULL);
++	devm_free_irq(priv->dev, r->irq, &r->work_data);
++	r->irq = 0;
++	cancel_work_sync(&r->work_data.complete_work);
++}
++
+ static int safexcel_request_ring_irq(void *pdev, int irqid,
+ 				     int is_pci_dev,
+-				     int ring_id,
+-				     irq_handler_t handler,
+-				     irq_handler_t threaded_handler,
+-				     struct safexcel_ring_irq_data *ring_irq_priv)
++				     struct safexcel_work_data *irq_data)
+ {
++	bool softirq = safexcel_softirq_completion(irq_data->priv);
+ 	int ret, irq, cpu;
+ 	struct device *dev;
+ 
+@@ -1220,16 +1270,17 @@
+ 		return -ENXIO;
+ 	}
+ 
+-	ret = devm_request_threaded_irq(dev, irq, handler,
+-					threaded_handler, IRQF_ONESHOT,
+-					dev_name(dev), ring_irq_priv);
++	ret = devm_request_threaded_irq(dev, irq, safexcel_irq_ring,
++					softirq ? NULL : safexcel_irq_ring_thread,
++					softirq ? IRQF_NO_AUTOEN : IRQF_ONESHOT,
++					dev_name(dev), irq_data);
+ 	if (ret) {
+ 		dev_err(dev, "unable to request IRQ %d\n", irq);
+ 		return ret;
+ 	}
+ 
+ 	/* Set affinity */
+-	cpu = cpumask_local_spread(ring_id, NUMA_NO_NODE);
++	cpu = cpumask_local_spread(irq_data->ring, NUMA_NO_NODE);
+ 	irq_set_affinity_hint(irq, get_cpu_mask(cpu));
+ 
+ 	return irq;
+@@ -1682,7 +1733,6 @@
+ 	for (i = 0; i < priv->config.rings; i++) {
+ 		char wq_name[9] = {0};
+ 		int irq;
+-		struct safexcel_ring_irq_data *ring_irq;
+ 
+ 		ret = safexcel_init_ring_descriptors(priv,
+ 						     &priv->ring[i].cdr,
+@@ -1701,22 +1751,15 @@
+ 			goto err_cleanup_rings;
+ 		}
+ 
+-		ring_irq = devm_kzalloc(dev, sizeof(*ring_irq), GFP_KERNEL);
+-		if (!ring_irq) {
+-			ret = -ENOMEM;
+-			goto err_cleanup_rings;
+-		}
+-
+-		ring_irq->priv = priv;
+-		ring_irq->ring = i;
++		priv->ring[i].work_data.priv = priv;
++		priv->ring[i].work_data.ring = i;
++		INIT_WORK(&priv->ring[i].work_data.work, safexcel_dequeue_work);
++		INIT_WORK(&priv->ring[i].work_data.complete_work, safexcel_complete_work);
+ 
+ 		irq = safexcel_request_ring_irq(pdev,
+ 						EIP197_IRQ_NUMBER(i, is_pci_dev),
+ 						is_pci_dev,
+-						i,
+-						safexcel_irq_ring,
+-						safexcel_irq_ring_thread,
+-						ring_irq);
++						&priv->ring[i].work_data);
+ 		if (irq < 0) {
+ 			dev_err(dev, "Failed to get IRQ ID for ring %d\n", i);
+ 			ret = irq;
+@@ -1724,11 +1767,6 @@
+ 		}
+ 
+ 		priv->ring[i].irq = irq;
+-		priv->ring[i].work_data.priv = priv;
+-		priv->ring[i].work_data.ring = i;
+-		INIT_WORK(&priv->ring[i].work_data.work,
+-			  safexcel_dequeue_work);
+-
+ 		snprintf(wq_name, 9, "wq_ring%d", i);
+ 		priv->ring[i].workqueue =
+ 			create_singlethread_workqueue(wq_name);
+@@ -1755,6 +1793,10 @@
+ 		goto err_cleanup_rings;
+ 	}
+ 
++	if (safexcel_softirq_completion(priv))
++		for (i = 0; i < priv->config.rings; i++)
++			enable_irq(priv->ring[i].irq);
++
+ 	ret = safexcel_register_algorithms(priv);
+ 	if (ret) {
+ 		dev_err(dev, "Failed to register algorithms (%d)\n", ret);
+@@ -1765,6 +1807,7 @@
+ 
+ err_cleanup_rings:
+ 	for (i = 0; i < priv->config.rings; i++) {
++		safexcel_stop_completion(priv, i);
+ 		if (priv->ring[i].irq)
+ 			irq_set_affinity_hint(priv->ring[i].irq, NULL);
+ 		if (priv->ring[i].workqueue)
+@@ -1869,13 +1912,16 @@
+ 	int i;
+ 
+ 	safexcel_unregister_algorithms(priv);
++	for (i = 0; i < priv->config.rings; i++)
++		safexcel_stop_completion(priv, i);
+ 	safexcel_hw_reset_rings(priv);
+ 
+ 	clk_disable_unprepare(priv->reg_clk);
+ 	clk_disable_unprepare(priv->clk);
+ 
+ 	for (i = 0; i < priv->config.rings; i++) {
+-		irq_set_affinity_hint(priv->ring[i].irq, NULL);
++		if (priv->ring[i].irq)
++			irq_set_affinity_hint(priv->ring[i].irq, NULL);
+ 		destroy_workqueue(priv->ring[i].workqueue);
+ 	}
+ }
+@@ -1921,6 +1967,7 @@
+ 	.context_align = 64,
+ 	.dma_bits = 32,
+ 	.lookaside_only = true,
++	.softirq_completion = true,
+ };
+ 
+ static const struct safexcel_priv_data eip196_ipq5332_data = {
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -690,6 +690,7 @@
+ 
+ struct safexcel_work_data {
+ 	struct work_struct work;
++	struct work_struct complete_work;
+ 	struct safexcel_crypto_priv *priv;
+ 	int ring;
+ };
+@@ -755,6 +756,7 @@
+ 	u8 context_align;
+ 	u8 dma_bits;
+ 	bool lookaside_only;
++	bool softirq_completion;
+ };
+ 
+ struct safexcel_priv_data {

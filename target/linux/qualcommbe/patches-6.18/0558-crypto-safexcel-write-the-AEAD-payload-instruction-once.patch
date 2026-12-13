@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel - write the AEAD payload instruction once
+
+Compute the payload instruction in regular registers and write the whole
+token to the command shadow ring. Preserve the separate hash padding
+instruction for CCM and the authentication-only path for GMAC.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel_cipher.c b/drivers/crypto/inside-secure/safexcel_cipher.c
+--- a/drivers/crypto/inside-secure/safexcel_cipher.c
++++ b/drivers/crypto/inside-secure/safexcel_cipher.c
+@@ -298,43 +298,35 @@
+ 	}
+ 
+ 	if (likely(cryptlen || ctx->alg == SAFEXCEL_CHACHA20)) {
+-		/* Fixup stat field for AAD direction instruction */
++		bool pad = ctx->xcm == EIP197_XCM_MODE_CCM && (cryptlen & 15);
++		unsigned int instructions = EIP197_TOKEN_INS_LAST |
++					    EIP197_TOKEN_INS_TYPE_HASH |
++					    EIP197_TOKEN_INS_TYPE_OUTPUT;
++
+ 		aadref->stat = 0;
+-
+-		/* Process crypto data */
+-		atoken->opcode = EIP197_TOKEN_OPCODE_DIRECTION;
+-		atoken->packet_length = cryptlen;
+-
+-		if (unlikely(ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP_GMAC)) {
+-			/* Fixup instruction field for AAD dir instruction */
++		if (unlikely(ctx->aead == EIP197_AEAD_TYPE_IPSEC_ESP_GMAC))
+ 			aadref->instructions = EIP197_TOKEN_INS_TYPE_HASH;
+-
+-			/* Do not send to crypt engine in case of GMAC */
+-			atoken->instructions = EIP197_TOKEN_INS_LAST |
+-					       EIP197_TOKEN_INS_TYPE_HASH |
+-					       EIP197_TOKEN_INS_TYPE_OUTPUT;
+-		} else {
+-			atoken->instructions = EIP197_TOKEN_INS_LAST |
+-					       EIP197_TOKEN_INS_TYPE_CRYPTO |
+-					       EIP197_TOKEN_INS_TYPE_HASH |
+-					       EIP197_TOKEN_INS_TYPE_OUTPUT;
++		else
++			instructions |= EIP197_TOKEN_INS_TYPE_CRYPTO;
++
++		*atoken++ = (struct safexcel_token) {
++			.opcode = EIP197_TOKEN_OPCODE_DIRECTION,
++			.packet_length = cryptlen,
++			.stat = pad ? 0 : EIP197_TOKEN_STAT_LAST_HASH,
++			.instructions = instructions,
++		};
++		atoksize++;
++
++		if (unlikely(pad)) {
++			/* Align the ciphertext hash input for CCM. */
++			*atoken++ = (struct safexcel_token) {
++				.opcode = EIP197_TOKEN_OPCODE_INSERT,
++				.packet_length = 16 - (cryptlen & 15),
++				.stat = EIP197_TOKEN_STAT_LAST_HASH,
++				.instructions = EIP197_TOKEN_INS_TYPE_HASH,
++			};
++			atoksize++;
+ 		}
+-
+-		cryptlen &= 15;
+-		if (unlikely(ctx->xcm == EIP197_XCM_MODE_CCM && cryptlen)) {
+-			atoken->stat = 0;
+-			/* For CCM only, pad crypto data to the hash engine */
+-			atoken++;
+-			atoksize++;
+-			atoken->opcode = EIP197_TOKEN_OPCODE_INSERT;
+-			atoken->packet_length = 16 - cryptlen;
+-			atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
+-			atoken->instructions = EIP197_TOKEN_INS_TYPE_HASH;
+-		} else {
+-			atoken->stat = EIP197_TOKEN_STAT_LAST_HASH;
+-		}
+-		atoken++;
+-		atoksize++;
+ 	}
+ 
+ 	if (direction == SAFEXCEL_ENCRYPT) {
