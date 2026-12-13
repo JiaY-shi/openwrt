@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel - disable extended result metadata on EIP196
+
+The EIP196 metadata option can survive a change of driver. The QSDK
+lookaside driver enables four additional result words, while safexcel
+allocates descriptors for the standard result token. Select the matching
+format before submitting any work and preserve the other PE debug bits.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel.c b/drivers/crypto/inside-secure/safexcel.c
+--- a/drivers/crypto/inside-secure/safexcel.c
++++ b/drivers/crypto/inside-secure/safexcel.c
+@@ -719,6 +719,15 @@
+ 		       EIP197_PE(priv) + EIP197_PE_OUT_DBUF_THRES(pe));
+ 
+ 		/* Processing Engine configuration */
++
++		/* EIP196 can append four metadata words beyond our result token. */
++		if (priv->data->version == EIP196_PLATFORM) {
++			void __iomem *debug = EIP197_PE(priv) + EIP197_PE_DEBUG(pe);
++
++			val = readl(debug);
++			if (val & EIP196_DEBUG_METADATA_ENABLE)
++				writel(val & ~EIP196_DEBUG_METADATA_ENABLE, debug);
++		}
+ 
+ 		/* Token & context configuration */
+ 		val = EIP197_PE_EIP96_TOKEN_CTRL_CTX_UPDATES |
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -363,6 +363,7 @@
+ #define EIP197_PE_EIP96_TOKEN_CTRL2_CTX_DONE	BIT(3)
+ 
+ /* EIP197_PE_DEBUG */
++#define EIP196_DEBUG_METADATA_ENABLE		BIT(31)
+ #define EIP197_DEBUG_OCE_BYPASS			BIT(1)
+ 
+ /* EIP197_STRC_CONFIG */

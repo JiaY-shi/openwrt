@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel - mark the last result descriptor by output length
+
+An in-place AEAD decrypt maps the input and output together, so the DMA
+scatterlist can extend beyond the end of the plaintext. When the tag is
+in a separate entry, the last payload entry is not the last mapped entry.
+The tag entry has no output and does not get a result descriptor.
+
+Mark the descriptor that consumes the remaining output bytes as last.
+The existing dummy descriptor still covers requests with no output.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel_cipher.c b/drivers/crypto/inside-secure/safexcel_cipher.c
+--- a/drivers/crypto/inside-secure/safexcel_cipher.c
++++ b/drivers/crypto/inside-secure/safexcel_cipher.c
+@@ -833,8 +833,8 @@
+ 
+ 	/* result descriptors */
+ 	for_each_sg(dst, sg, sreq->nr_dst, i) {
+-		bool last = (i == sreq->nr_dst - 1);
+ 		u32 len = sg_dma_len(sg);
++		bool last;
+ 
+ 		/* only allow the part of the buffer we know we need */
+ 		if (len > totlen_dst)
+@@ -842,6 +842,7 @@
+ 		if (unlikely(!len))
+ 			break;
+ 		totlen_dst -= len;
++		last = !totlen_dst;
+ 
+ 		/* skip over AAD space in buffer - not written */
+ 		if (assoclen) {

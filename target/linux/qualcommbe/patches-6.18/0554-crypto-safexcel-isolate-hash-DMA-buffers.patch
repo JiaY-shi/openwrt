@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: crypto: safexcel: isolate hash DMA buffers from request metadata
+
+On non-coherent EIP196 systems, DMA writes to the hash state can share
+cache lines with request bookkeeping. The CPU can overwrite the result
+while unmapping or updating that bookkeeping. On IPQ5332 this produced
+zero SHA-384 and SHA-512 digests and incorrect related HMAC results.
+
+Give the digest and cache buffers their own DMA-aligned storage. Reserve
+padding for the aligned hash request context in the stack invalidation
+request as well.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/crypto/inside-secure/safexcel.h b/drivers/crypto/inside-secure/safexcel.h
+--- a/drivers/crypto/inside-secure/safexcel.h
++++ b/drivers/crypto/inside-secure/safexcel.h
+@@ -59,7 +59,8 @@
+ #define EIP197_SKCIPHER_REQ_SIZE	sizeof(struct skcipher_request) + \
+ 					sizeof(struct safexcel_cipher_req)
+ #define EIP197_AHASH_REQ_SIZE		sizeof(struct ahash_request) + \
+-					sizeof(struct safexcel_ahash_req)
++					CRYPTO_DMA_PADDING + \
++						sizeof(struct safexcel_ahash_req)
+ #define EIP197_AEAD_REQ_SIZE		sizeof(struct aead_request) + \
+ 					sizeof(struct safexcel_cipher_req)
+ #define EIP197_REQUEST_ON_STACK(name, type, size) \
+diff --git a/drivers/crypto/inside-secure/safexcel_hash.c b/drivers/crypto/inside-secure/safexcel_hash.c
+--- a/drivers/crypto/inside-secure/safexcel_hash.c
++++ b/drivers/crypto/inside-secure/safexcel_hash.c
+@@ -54,17 +54,17 @@
+ 	u8 state_sz;    /* expected state size, only set once */
+ 	u8 block_sz;    /* block size, only set once */
+ 	u8 digest_sz;   /* output digest size, only set once */
+-	__le32 state[SHA3_512_BLOCK_SIZE /
+-		     sizeof(__le32)] __aligned(sizeof(__le32));
+-
+ 	u64 len;
+ 	u64 processed;
+ 
+-	u8 cache[HASH_CACHE_SIZE] __aligned(sizeof(u32));
+ 	dma_addr_t cache_dma;
+ 	unsigned int cache_sz;
+ 
+-	u8 cache_next[HASH_CACHE_SIZE] __aligned(sizeof(u32));
++	/* Keep streaming DMA buffers out of the request's metadata cache lines. */
++	__le32 state[SHA3_512_BLOCK_SIZE /
++		     sizeof(__le32)] __aligned(CRYPTO_DMA_ALIGN);
++	u8 cache[HASH_CACHE_SIZE] __aligned(CRYPTO_DMA_ALIGN);
++	u8 cache_next[HASH_CACHE_SIZE] __aligned(CRYPTO_DMA_ALIGN);
+ };
+ 
+ static inline u64 safexcel_queued_len(struct safexcel_ahash_req *req)
