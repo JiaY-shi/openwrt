@@ -194,6 +194,7 @@ define KernelPackage/crypto-ctr/aarch64-ce
   AUTOLOAD+=aes-ce-cipher aes-ce-blk
 endef
 
+KernelPackage/crypto-ctr/qualcommbe=$(KernelPackage/crypto-ctr/aarch64-ce)
 KernelPackage/crypto-ctr/qualcommax=$(KernelPackage/crypto-ctr/aarch64-ce)
 
 $(eval $(call KernelPackage,crypto-ctr))
@@ -506,9 +507,13 @@ $(eval $(call KernelPackage,crypto-hw-padlock))
 
 
 define KernelPackage/crypto-hw-safexcel
-  TITLE:= MVEBU SafeXcel Crypto Engine module
-  DEPENDS:=@(TARGET_mvebu_cortexa53||TARGET_mvebu_cortexa72||TARGET_mediatek_filogic||TARGET_mediatek_mt7623) \
-	+eip197-mini-firmware +kmod-crypto-authenc +kmod-crypto-des +kmod-crypto-md5 +kmod-crypto-hmac \
+  TITLE:= SafeXcel Crypto Engine module
+  DEPENDS:=@(TARGET_mvebu_cortexa53||TARGET_mvebu_cortexa72||TARGET_mediatek_filogic||TARGET_mediatek_mt7623||TARGET_qualcommbe_ipq53xx) \
+	+!TARGET_qualcommbe_ipq53xx:eip197-mini-firmware \
+	+TARGET_qualcommbe_ipq53xx:kmod-crypto-sha3 \
+	+TARGET_qualcommbe_ipq53xx:kmod-crypto-chacha20poly1305 \
+	+TARGET_qualcommbe_ipq53xx:kmod-crypto-ctr \
+	+kmod-crypto-authenc +kmod-crypto-des +kmod-crypto-md5 +kmod-crypto-hmac \
 	+kmod-crypto-sha1 +kmod-crypto-sha256 +kmod-crypto-sha512
   KCONFIG:= \
 	CONFIG_CRYPTO_HW=y \
@@ -519,8 +524,9 @@ define KernelPackage/crypto-hw-safexcel
 endef
 
 define KernelPackage/crypto-hw-safexcel/description
-MVEBU's EIP97 and EIP197 Cryptographic Engine driver designed by
-Inside Secure. This is found on Marvell Armada 37xx/7k/8k SoCs.
+Driver for the Inside Secure SafeXcel EIP97, EIP196 and EIP197
+cryptographic engines. The IPQ5332 EIP196 supports lookaside
+acceleration through the kernel Crypto API without external firmware.
 
 Particular version of these IP (EIP197B and EIP197D) require firmware.
 The mini firmware package provides limited functionality, for most operations

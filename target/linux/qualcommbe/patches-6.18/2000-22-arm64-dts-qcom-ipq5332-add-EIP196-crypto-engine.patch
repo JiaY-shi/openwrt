@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Subject: arm64: dts: qcom: ipq5332: describe the EIP196 crypto engine
+
+The EIP196 has four lookaside DMA rings. Describe the engine, its
+NSS clocks and its IRQs in the SoC device tree.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/arch/arm64/boot/dts/qcom/ipq5332.dtsi b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+index fafa55c..231b113 100644
+--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+@@ -1338,6 +1338,21 @@
+ 			status = "disabled";
+ 		};
+ 
++		crypto: crypto@39800000 {
++			compatible = "qcom,ipq5332-eip196";
++			reg = <0x39800000 0x100000>;
++			interrupts = <GIC_SPI 107 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 108 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>,
++				     <GIC_SPI 110 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-names = "ring0", "ring1", "ring2", "ring3";
++			clocks = <&nsscc NSS_CC_EIP_CLK>,
++				 <&nsscc NSS_CC_NSSNOC_EIP_CLK>;
++			clock-names = "core", "reg";
++			assigned-clocks = <&nsscc NSS_CC_EIP_BFDCD_CLK_SRC>;
++			assigned-clock-rates = <300000000>;
++		};
++
+ 		nsscc: clock-controller@39b00000 {
+ 			compatible = "qcom,ipq5332-nsscc";
+ 			reg = <0x39b00000 0x80000>;
