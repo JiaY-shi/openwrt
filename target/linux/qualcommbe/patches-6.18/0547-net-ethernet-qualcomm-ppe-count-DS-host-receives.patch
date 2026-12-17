@@ -1,0 +1,78 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH 2/2] net: ethernet: qualcomm: ppe: count direct VP host receives once
+
+AP packets that travel directly through REO2PPE to EDMA never pass
+through the normal mac80211 Ethernet RX accounting. Charge a complete
+frame once when it reaches the CPU stack successfully. Use the length
+before eth_type_trans(), as mac80211 does. Check that the original
+netdevice still owns a successfully routed Direct Switch VP and uses
+the expected per-CPU statistics type.
+
+Do not charge every VP fallback. Software injection shares the port
+but its zero-initialised descriptor carries no service code. Count
+only the peer Direct Switch service code preserved by the PPE. A
+different or missing code is deliberately left uncounted.
+
+The host RX descriptor gives us a VP but no authoritative link/peer
+identity. Do not infer per-station or per-link counters from the
+source address or from the number of associated stations.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+index 28970e2..537b251 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -60,6 +60,7 @@
+ 
+ struct ppe_vp_slot {
+ 	struct net_device __rcu *dev;
++	struct net_device *ds_dev;	/* Identity only, never dereferenced. */
+ 	struct rhashtable flows;
+ 	atomic_t nflows;
+ 	struct nf_hook_ops nf_ops;
+@@ -346,6 +347,7 @@ static void ppe_vp_slot_release(struct ppe_device *ppe_dev,
+ 	struct net_device *dev = rcu_access_pointer(vp->slots[i].dev);
+ 	int ret;
+ 
++	WRITE_ONCE(vp->slots[i].ds_dev, NULL);
+ 	ppe_vp_hook_unregister(&vp->slots[i], dev);
+ 	ret = ppe_vp_hw_set(ppe_dev, PPE_VP_PORT_BASE + i, false);
+ 	if (ret) {
+@@ -479,6 +481,7 @@ void ppe_vp_put(struct ppe_device *ppe_dev, int vp)
+ int ppe_vp_queue_set(struct ppe_device *ppe_dev, int port, int queue, int profile)
+ {
+ 	struct ppe_queue_ucast_dest dest = { .dest_port = port };
++	bool direct = queue >= 0;
+ 	struct ppe_vp *vp = ppe_dev->vp;
+ 	int i = port - PPE_VP_PORT_BASE, ret;
+ 
+@@ -504,6 +507,9 @@ int ppe_vp_queue_set(struct ppe_device *ppe_dev, int port, int queue, int profil
+ 		profile = EDMA_CPU_PORT_PROFILE_ID;
+ 	}
+ 	ret = ppe_queue_ucast_base_set(ppe_dev, dest, queue, profile);
++	if (!ret)
++		WRITE_ONCE(vp->slots[i].ds_dev,
++			   direct ? rcu_access_pointer(vp->slots[i].dev) : NULL);
+ unlock:
+ 	mutex_unlock(&vp->lock);
+ 	return ret;
+@@ -602,8 +608,17 @@ bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp, struct sk_buff *skb,
+ 	 */
+ 	ppe_vp_miss_disable(ppe_dev, vp);
+ 	skb->protocol = eth_type_trans(skb, dev);
+-	if (netif_receive_skb(skb) == NET_RX_SUCCESS)
++	if (netif_receive_skb(skb) == NET_RX_SUCCESS) {
+ 		ppe_vp_rx_record(vpt, i, service_code, len);
++		/* WBE Direct Switch bypasses the mac80211 RX counters.
++		 * A software VP injection has already been counted there
++		 * and carries service code zero. Never infer an RX peer.
++		 */
++		if (service_code == PPE_DS_SERVICE_CODE &&
++		    READ_ONCE(vpt->slots[i].ds_dev) == dev &&
++		    dev->pcpu_stat_type == NETDEV_PCPU_STAT_TSTATS && dev->tstats)
++			dev_sw_netstats_rx_add(dev, len);
++	}
+ 	rcu_read_unlock();
+ 
+ 	return true;
