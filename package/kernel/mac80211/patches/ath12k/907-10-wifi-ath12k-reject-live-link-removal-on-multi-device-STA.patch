@@ -1,0 +1,42 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: reject live link removal on multi-device STA
+
+On IPQ5332 + QCN9274, changing an associated STA from two active
+links to one during an advertised TTLM was followed by a vdev delete
+timeout, a stale peer, and missing link state in sta_state and set_key
+on disconnect. The next connection received a vdev start error.
+
+ath12k_mac_op_change_sta_links() defers firmware peer removal until
+the entire ML STA is deleted. Accepting a smaller set in
+can_activate_links allows mac80211 to remove a live link VIF before
+that deletion. The local preferred-primary implementation also has
+no live primary migration.
+
+Reject removals and replacements before mac80211 starts changing
+links. A TTLM that cannot be honored now takes the mac80211 disconnect
+path, which tears down the STA while both VIFs still exist. The STA
+may have to reconnect. Link addition, ordinary full teardown and
+AP operation retain their existing paths.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -8464,7 +8464,16 @@
+ 				      struct ieee80211_vif *vif,
+ 				      u16 active_links)
+ {
+-	/* TODO: Handle recovery case */
++	struct ath12k_hw *ah = hw->priv;
++
++	/* Multi-device firmware requires all link peers to be deleted
++	 * together. Reject a live removal before mac80211 detaches the
++	 * channel and drops the link VIF while its STA still exists.
++	 */
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc &&
++	    ieee80211_vif_is_mld(vif) && (vif->active_links & ~active_links) &&
++	    ah->radio[0].ab->ag->num_devices > 1)
++		return false;
+ 
+ 	return true;
+ }

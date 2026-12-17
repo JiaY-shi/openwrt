@@ -1,0 +1,72 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: retire orphan link STA on final disconnect
+
+After a missing link VIF was reported during ML STA removal, the
+discrete radio kept receiving kickout events for a peer with zero
+valid STA links and driver link mask 0x2. The existing final cleanup
+skips the link STA completely if the corresponding VIF is gone.
+
+On final station-mode teardown, remove the link STA from its radio's
+address table, cancel its update work and use the existing RCU-aware
+unassign helper even if the VIF is already gone. Match the object
+under the base lock to preserve any replacement at the same address.
+
+Leave firmware failure handling, peer ID quarantine and the normal
+per-link removal path intact. A missing VIF provides no authority to
+issue further commands or adjust a radio's counters.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -7415,6 +7415,31 @@
+ 	return 0;
+ }
+ 
++/* A removed link VIF no longer identifies the radio. Drop only an
++ * entry which still belongs to this link STA, including after roaming.
++ */
++static void ath12k_mac_unhash_orphan_sta(struct ath12k_hw *ah,
++					 struct ath12k_link_sta *arsta)
++{
++	struct ath12k_base *ab;
++	struct ath12k *ar;
++	int i;
++
++	lockdep_assert_wiphy(ah->hw->wiphy);
++
++	for_each_ar(ah, ar, i) {
++		ab = ar->ab;
++		spin_lock_bh(&ab->base_lock);
++		if (ab->rhead_sta_addr &&
++		    ath12k_link_sta_find_by_addr(ab, arsta->addr) == arsta) {
++			ath12k_link_sta_rhash_delete(ab, arsta);
++			spin_unlock_bh(&ab->base_lock);
++			break;
++		}
++		spin_unlock_bh(&ab->base_lock);
++	}
++}
++
+ static void ath12k_mac_ml_station_remove(struct ath12k_vif *ahvif,
+ 					 struct ath12k_sta *ahsta)
+ {
+@@ -7448,8 +7473,17 @@
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		arvif = wiphy_dereference(ah->hw->wiphy, ahvif->link[link_id]);
+ 		arsta = wiphy_dereference(ah->hw->wiphy, ahsta->link[link_id]);
+-		if (!arvif || !arsta)
++		if (!arsta)
+ 			continue;
++
++		if (!arvif || !arvif->ar) {
++			if (ahvif->vdev_type == WMI_VDEV_TYPE_STA) {
++				ath12k_mac_unhash_orphan_sta(ah, arsta);
++				wiphy_work_cancel(ah->hw->wiphy, &arsta->update_wk);
++				ath12k_mac_free_unassign_link_sta(ah, ahsta, link_id);
++			}
++			continue;
++		}
+ 
+ 		ar = arvif->ar;
+ 
