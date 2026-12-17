@@ -1,0 +1,127 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: flush STA TIDs before dormant link reconnect
+
+On the IPQ5332 link, data submitted after a single-active-link
+reassociation can remain pending until peer teardown. mac80211
+requests a drop before deauthentication. The driver currently
+ignores that request and the following non-drop flush waits five
+seconds for data completions before it can tear down the peer.
+
+For the one-shot reconnect after dormant link restoration only,
+request the normal peer TID flush at the pre-deauth drop point.
+Use the authorized association link's address and vdev on the
+IPQ5332, with the wiphy locked and RCU released before WMI.
+Keep all completion accounting, timeouts and normal teardown intact.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -560,6 +560,7 @@
+ 	/* STA association that started with a dormant partner link. */
+ 	u16 assoc_dormant_links;
+ 	bool restore_pending;
++	bool flush_on_reconnect;
+ 	bool enable_4addr;
+ };
+ 
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4608,6 +4608,7 @@
+ 	    (vif->valid_links & ~vif->active_links) != missing)
+ 		return;
+ 
++	ahsta->flush_on_reconnect = true;
+ 	ath12k_info(ahsta->ahvif->ah->radio[0].ab,
+ 		    "reconnecting MLO STA after dormant link restoration, valid %#x active %#x\n",
+ 		    vif->valid_links, vif->active_links);
+@@ -8202,6 +8203,7 @@
+ 			selected_links = ieee80211_vif_usable_links(vif);
+ 			ahsta->assoc_dormant_links = 0;
+ 			ahsta->restore_pending = false;
++			ahsta->flush_on_reconnect = false;
+ 			if (sta->mlo && !vif->p2p && vif->dormant_links &&
+ 			    !vif->suspended_links && hweight16(vif->valid_links) == 2 &&
+ 			    hweight16(selected_links) == 1 && ath12k_mac_sta_dormant_pair(ah))
+@@ -13258,6 +13260,67 @@
+ 	return ath12k_mac_flush(ar);
+ }
+ 
++/* At the pre-deauth drop request mac80211 has stopped TX and purged
++ * software queues. The associated peer is still present. Ask WBE to
++ * release outstanding data TIDs before the normal completion wait.
++ */
++static void ath12k_mac_flush_reconnect(struct ieee80211_hw *hw,
++				       struct ieee80211_vif *vif)
++{
++	struct ath12k_link_vif *arvif;
++	struct ath12k_link_sta *arsta;
++	struct ieee80211_sta *sta;
++	struct ath12k_sta *ahsta;
++	u8 addr[ETH_ALEN];
++	struct ath12k *ar;
++	u8 id, vdev_id;
++	int ret;
++
++	lockdep_assert_wiphy(hw->wiphy);
++
++	scoped_guard(rcu) {
++		sta = ieee80211_find_sta(vif, vif->cfg.ap_addr);
++		if (!sta || !sta->mlo)
++			return;
++
++		ahsta = ath12k_sta_to_ahsta(sta);
++		if (!ahsta->flush_on_reconnect)
++			return;
++
++		ahsta->flush_on_reconnect = false;
++		id = ahsta->assoc_link_id;
++		if (ahsta->state != IEEE80211_STA_AUTHORIZED ||
++		    ahsta->ahvif != ath12k_vif_to_ahvif(vif) ||
++		    id >= IEEE80211_MLD_MAX_NUM_LINKS || vif->active_links != BIT(id))
++			return;
++
++		arsta = wiphy_dereference(hw->wiphy, ahsta->link[id]);
++		arvif = wiphy_dereference(hw->wiphy, ahsta->ahvif->link[id]);
++		if (!arsta || !arvif || arsta->arvif != arvif || !arvif->is_up ||
++		    arvif->vdev_id > U8_MAX || !ether_addr_equal(arsta->addr, arvif->bssid))
++			return;
++
++		ar = arvif->ar;
++		if (!ar || ar->ab->hw_rev != ATH12K_HW_IPQ5332_HW10 ||
++		    atomic_read(&ar->dp.num_tx_pending) <= 0 ||
++		    test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
++		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags))
++			return;
++
++		ether_addr_copy(addr, arsta->addr);
++		vdev_id = arvif->vdev_id;
++	}
++
++	/* WMI can sleep. Only the wiphy-owned radio and copied IDs remain. */
++	ret = ath12k_wmi_send_peer_flush_tids_cmd(ar, addr, 0xff, vdev_id);
++	if (ret)
++		ath12k_warn(ar->ab, "failed to flush reconnect peer on vdev %u: %d\n",
++			    vdev_id, ret);
++	else
++		ath12k_info(ar->ab, "requested reconnect peer TID flush on vdev %u\n",
++			    vdev_id);
++}
++
+ void ath12k_mac_op_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			 u32 queues, bool drop)
+ {
+@@ -13271,8 +13334,12 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
+-	if (drop)
++	if (drop) {
++		if (vif && vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc &&
++		    ieee80211_vif_is_mld(vif) && !vif->p2p)
++			ath12k_mac_flush_reconnect(hw, vif);
+ 		return;
++	}
+ 
+ 	for_each_ar(ah, ar, i)
+ 		wiphy_work_flush(hw->wiphy, &ar->wmi_mgmt_tx_work);
