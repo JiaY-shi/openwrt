@@ -1,0 +1,38 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: check advertised TTLM duration on both links
+
+On WBE.1.6-01270 with a 100 TU beacon interval and a DTIM period of 2,
+a 2929 TU mapping reached switch expiry but stayed established past
+its requested duration. A 3000 TU mapping produced duration expiry
+with the same 500 TU switch time.
+
+Require a whole number of DTIM intervals on every link before recording
+the cookie or issuing WMI. Leave switch time unchanged. Reject an invalid
+duration instead of silently changing the mapping requested by hostapd.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -11247,6 +11247,7 @@
+ 
+ 	for_each_set_bit(id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+ 		struct ath12k *ar;
++		u32 dtim_tu;
+ 
+ 		arvif = wiphy_dereference(hw->wiphy, ahvif->link[id]);
+ 		if (!arvif || arvif->link_id != id || !arvif->ar ||
+@@ -11264,6 +11265,13 @@
+ 		    test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
+ 		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags))
+ 			return -EBUSY;
++
++		/* WBE may never expire a partial DTIM interval. Check even
++		 * links temporarily disabled by the requested mapping.
++		 */
++		dtim_tu = (u32)conf->beacon_int * conf->dtim_period;
++		if (!dtim_tu || params->duration % dtim_tu)
++			return -EINVAL;
+ 
+ 		beacon = max_t(u32, beacon, conf->beacon_int);
+ 		all |= BIT(ar->hw_link_id);

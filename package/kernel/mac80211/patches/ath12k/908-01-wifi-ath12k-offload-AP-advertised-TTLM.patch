@@ -1,0 +1,863 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: offload advertised AP TTLM on the WBE.1.6 pair
+
+Use the existing mac80211 AP TTLM request, cancellation and cookie event
+API. WBE schedules both chips with one AP vdev command, generates the
+beacon element and owns both timers. The per-link Switch TSF reports,
+switch expiry and duration expiry drive the notifications. A successful
+command submission alone cannot establish a mapping. A lost event does
+not synthesize an expiry. The old cookie stays busy until an expiry,
+interface teardown or hardware restart.
+
+The ABI has no separate TTLM service bit. Require both 11be radios, MLO,
+IPQ5332/QCN9274 SoC IDs and the specific firmware build from the vendor
+feed. A read-only ath12k module parameter adv_ttlm=0 disables the path
+before wiphy registration. Do not enable nontransmitted BSSID, negotiated
+TTLM, concurrent mappings or dynamic link additions during a mapping.
+
+WBE clears a critical update in hardware after the DTIM. Forward a
+critical update ID to mac80211 only after a full DTIM interval and an
+unambiguous firmware CU clear report. This can defer the notification on
+an idle AP until a management RX report arrives.
+
+ABI references: Telecom Infra Project wlan-ap, qca-wifi-7 feed at
+c9e6b5427e7ae8a6049f8d3ba3bd4c3264cb7179, ath12k patches 0292-0001,
+0292-0003, 0339-0004, 0381-0001, 0419-0001 through 0419-0004,
+0525-01 and subsys 0374-01. Firmware catalogs IPQ5332/Data.msc and
+QCN92XX/Data.msc identify the broadcast timers and mapping events.
+The driver adaptation uses the BSD-3-Clause-Clear ath12k ABI.
+Copyright (c) 2018-2021 The Linux Foundation. All rights reserved.
+Copyright (c) 2021-2025 Qualcomm Innovation Center, Inc.
+All rights reserved.
+Original Qualcomm contributors include Aditya Kumar Singh, Yuvarani V,
+Rathees Kumar R Chinannan, Shwetha G K and Amith A.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -356,10 +356,25 @@
+ 	bool pairwise_key_done;
+ 	u16 num_stations;
+ 	bool is_csa_in_progress;
++	/* Accepted template for the pending Critical Update on this link. */
++	u32 crit_update_id;
++	unsigned long crit_update_after;
+ 	struct wiphy_work bcn_tx_work;
+ 
+ 	bool set_wds_vdev_param;
+ 	bool nawds_enabled;
++};
++
++struct ath12k_adv_ttlm {
++	/* Serializes the two WMI event streams with the request and teardown. */
++	spinlock_t lock;
++	u64 cookie;
++	u16 links;
++	u16 started;
++	unsigned long earliest_end;
++	bool switched;
++	bool established;
++	bool cancelled;
+ };
+ 
+ struct ath12k_vif {
+@@ -390,6 +405,7 @@
+ 	u32 aid;
+ 	bool ps;
+ 
++	struct ath12k_adv_ttlm adv_ttlm;
+ 	struct ath12k_link_vif deflink;
+ 	struct ath12k_link_vif __rcu *link[ATH12K_NUM_MAX_LINKS];
+ 	struct ath12k_vif_cache *cache[IEEE80211_MLD_MAX_NUM_LINKS];
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -6,6 +6,7 @@
+ 
+ #include <net/mac80211.h>
+ #include <net/cfg80211.h>
++#include <linux/moduleparam.h>
+ #include <linux/etherdevice.h>
+ 
+ #include "mac.h"
+@@ -23,6 +24,10 @@
+ #include "debugfs_sta.h"
+ #include "dp.h"
+ #include "dp_cmn.h"
++
++static bool adv_ttlm = true;
++module_param_named(adv_ttlm, adv_ttlm, bool, 0444);
++MODULE_PARM_DESC(adv_ttlm, "Enable AP advertised TTLM on matched WBE.1.6 firmware");
+ 
+ #define CHAN2G(_channel, _freq, _flags) { \
+ 	.band                   = NL80211_BAND_2GHZ, \
+@@ -1810,6 +1815,39 @@
+ 	return ret;
+ }
+ 
++/* WBE inserts and counts down the TTLM element in the Beacon itself.
++ * Keep hostapd's Probe and Association Response elements untouched.
++ */
++static int ath12k_ttlm_strip_beacon(struct sk_buff *bcn,
++				    struct ieee80211_mutable_offsets *offs)
++{
++	const size_t start = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++	const struct element *elem;
++	unsigned int pos, len, i;
++
++	if (bcn->len < start)
++		return -EINVAL;
++
++	elem = cfg80211_find_ext_elem(WLAN_EID_EXT_TID_TO_LINK_MAPPING,
++				      bcn->data + start, bcn->len - start);
++	if (!elem || elem->datalen < 2 ||
++	    !(elem->data[1] & IEEE80211_TTLM_CONTROL_EXPECTED_DUR_PRESENT))
++		return 0;
++
++	pos = (const u8 *)elem - bcn->data;
++	len = sizeof(*elem) + elem->datalen;
++	if (offs->tim_offset >= pos)
++		return -EINVAL;
++	for (i = 0; i < ARRAY_SIZE(offs->cntdwn_counter_offs); i++)
++		if (offs->cntdwn_counter_offs[i] >= pos + len)
++			offs->cntdwn_counter_offs[i] -= len;
++	if (offs->mbssid_off >= pos + len)
++		offs->mbssid_off -= len;
++	memmove(bcn->data + pos, bcn->data + pos + len, bcn->len - pos - len);
++	skb_trim(bcn, bcn->len - len);
++	return 0;
++}
++
+ static int ath12k_mac_setup_bcn_tmpl(struct ath12k_link_vif *arvif)
+ {
+ 	struct ath12k_vif *ahvif = arvif->ahvif;
+@@ -1894,6 +1932,14 @@
+ 				    ret);
+ 			goto free_bcn_skb;
+ 		}
++	}
++
++	if (vif->valid_links &&
++	    wiphy_ext_feature_isset(ath12k_ar_to_hw(ar)->wiphy,
++				    NL80211_EXT_FEATURE_AP_ADV_TTLM)) {
++		ret = ath12k_ttlm_strip_beacon(bcn, &offs);
++		if (ret)
++			goto free_bcn_skb;
+ 	}
+ 
+ 	ret = ath12k_wmi_bcn_tmpl(arvif, &offs, bcn, NULL);
+@@ -4429,6 +4475,15 @@
+ 	u8 link_id;
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
++
++	/* The firmware command describes one fixed membership. A newly
++	 * created vdev would need a separate, synchronized mapping.
++	 */
++	if (to_add && vif->type == NL80211_IFTYPE_AP) {
++		guard(spinlock_bh)(&ahvif->adv_ttlm.lock);
++		if (ahvif->adv_ttlm.cookie)
++			return -EBUSY;
++	}
+ 
+ 	ath12k_generic_dbg(ATH12K_DBG_MAC,
+ 			   "mac vif link changed for MLD %pM old_links 0x%x new_links 0x%x\n",
+@@ -11115,6 +11170,158 @@
+ 	return arvif->ar;
+ }
+ 
++/* No dedicated service bit exists in this WBE ABI. Both members must
++ * report the exact firmware that implements AP TTLM and per-link CU.
++ */
++static bool ath12k_ttlm_supported(struct ath12k_hw *ah)
++{
++	const struct target_info *target;
++	const char *build_id;
++	struct ath12k_base *ab;
++	struct ath12k *ar;
++	bool ipq = false, qcn = false;
++	int i;
++
++	if (!adv_ttlm || ah->num_radio != 2)
++		return false;
++
++	for_each_ar(ah, ar, i) {
++		ab = ar->ab;
++		target = &ab->qmi.target;
++		/* Some QMI replies include the literal field name. */
++		build_id = target->fw_build_id;
++		build_id += str_has_prefix(build_id, "QC_IMAGE_VERSION_STRING=");
++		if (!ab->ag->mlo_capable ||
++		    !test_bit(WMI_TLV_SERVICE_11BE, ab->wmi_ab.svc_map) ||
++		    target->fw_version != 0x160804f6 ||
++		    strcmp(build_id, "WLAN.WBE.1.6-01270-QCAHKSWPL_SILICONZ-1"))
++			return false;
++		if (ab->hw_rev == ATH12K_HW_IPQ5332_HW10 &&
++		    target->soc_id == 0x201a0101)
++			ipq = true;
++		if (ab->hw_rev == ATH12K_HW_QCN9274_HW20 &&
++		    target->soc_id == 0x401a2200)
++			qcn = true;
++	}
++	return ipq && qcn;
++}
++
++static void ath12k_ttlm_lost(struct ath12k_vif *ahvif)
++{
++	struct ath12k_adv_ttlm *t = &ahvif->adv_ttlm;
++	struct cfg80211_adv_ttlm_event event = {
++		.cmd = NL80211_CMD_ADV_TTLM_ENDED,
++	};
++
++	spin_lock_bh(&t->lock);
++	event.cookie = t->cookie;
++	t->cookie = 0;
++	spin_unlock_bh(&t->lock);
++	if (event.cookie)
++		ieee80211_adv_ttlm_notify(ahvif->vif, &event, GFP_KERNEL);
++}
++
++int ath12k_mac_op_adv_ttlm_request(struct ieee80211_hw *hw,
++				   struct ieee80211_vif *vif,
++				   struct cfg80211_adv_ttlm_params *params)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
++	struct ath12k_adv_ttlm *t = &ahvif->adv_ttlm;
++	unsigned long links = vif->valid_links;
++	struct ath12k_link_vif *arvif, *tx = NULL;
++	struct ieee80211_bss_conf *conf;
++	u16 kept = 0, all = 0;
++	u32 beacon = 0, min_tu;
++	unsigned int id;
++	int ret;
++
++	lockdep_assert_wiphy(hw->wiphy);
++	if (vif->type != NL80211_IFTYPE_AP || vif->p2p ||
++	    !ath12k_ttlm_supported(ahvif->ah) || hweight16(links) != 2)
++		return -EOPNOTSUPP;
++
++	if (!params->links || params->links == links || (params->links & ~links) ||
++	    !params->duration || params->duration > 0xffffff ||
++	    !params->switch_time || params->switch_time > U16_MAX)
++		return -EINVAL;
++
++	for_each_set_bit(id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		struct ath12k *ar;
++
++		arvif = wiphy_dereference(hw->wiphy, ahvif->link[id]);
++		if (!arvif || arvif->link_id != id || !arvif->ar ||
++		    !arvif->is_created || !arvif->is_started || !arvif->is_up)
++			return -ENOLINK;
++
++		ar = arvif->ar;
++		conf = ath12k_mac_get_link_bss_conf(arvif);
++		if (!conf || conf->nontransmitted || conf->ema_ap ||
++		    arvif->vdev_id >= 64 || ar->hw_link_id >= 16 ||
++		    (all & BIT(ar->hw_link_id)))
++			return -EOPNOTSUPP;
++
++		if (conf->csa_active || conf->color_change_active ||
++		    test_bit(ATH12K_FLAG_RECOVERY, &ar->ab->dev_flags) ||
++		    test_bit(ATH12K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags))
++			return -EBUSY;
++
++		beacon = max_t(u32, beacon, conf->beacon_int);
++		all |= BIT(ar->hw_link_id);
++		if (params->links & BIT(id)) {
++			kept |= BIT(ar->hw_link_id);
++			tx = arvif;
++		}
++	}
++	if (!tx || !kept || all == kept)
++		return -ENOLINK;
++
++	spin_lock_bh(&t->lock);
++	if (t->cookie) {
++		spin_unlock_bh(&t->lock);
++		return -EBUSY;
++	}
++	t->cookie = params->cookie;
++	t->links = links;
++	t->started = 0;
++	/* WBE echoes no cookie. Ignore a previous vdev's delayed expiry
++	 * during the new interval, allowing one beacon of rounding.
++	 */
++	min_tu = params->duration - min(beacon, params->duration / 2);
++	t->earliest_end = jiffies +
++		msecs_to_jiffies(DIV_ROUND_UP_ULL((u64)min_tu * 1024, 1000));
++	t->switched = false;
++	t->established = false;
++	t->cancelled = false;
++	spin_unlock_bh(&t->lock);
++
++	/* A single vdev command is synchronized to the other chip by WBE. */
++	ret = ath12k_wmi_adv_ttlm(tx, params, kept, all & ~kept);
++	if (ret) {
++		spin_lock_bh(&t->lock);
++		t->cookie = 0;
++		spin_unlock_bh(&t->lock);
++	}
++	return ret;
++}
++EXPORT_SYMBOL(ath12k_mac_op_adv_ttlm_request);
++
++void ath12k_mac_op_adv_ttlm_cancel(struct ieee80211_hw *hw,
++				   struct ieee80211_vif *vif, u64 cookie)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
++	struct ath12k_adv_ttlm *t = &ahvif->adv_ttlm;
++
++	lockdep_assert_wiphy(hw->wiphy);
++	/* No abort acknowledgment in this ABI. Keep the cookie until the
++	 * real duration-expired indication or destruction of the interface.
++	 */
++	spin_lock_bh(&t->lock);
++	if (cookie == t->cookie)
++		t->cancelled = true;
++	spin_unlock_bh(&t->lock);
++}
++EXPORT_SYMBOL(ath12k_mac_op_adv_ttlm_cancel);
++
+ int ath12k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 				struct ieee80211_vif *vif)
+ {
+@@ -11128,7 +11335,11 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	/* A hardware restart recreates the vdevs without their mapping. */
++	if (ahvif->vif == vif && vif->type == NL80211_IFTYPE_AP)
++		ath12k_ttlm_lost(ahvif);
+ 	memset(ahvif, 0, sizeof(*ahvif));
++	spin_lock_init(&ahvif->adv_ttlm.lock);
+ 
+ 	ahvif->ah = ah;
+ 	ahvif->vif = vif;
+@@ -11277,6 +11488,9 @@
+ 	u8 link_id;
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
++
++	if (vif->type == NL80211_IFTYPE_AP)
++		ath12k_ttlm_lost(ahvif);
+ 
+ 	for (link_id = 0; link_id < ATH12K_NUM_MAX_LINKS; link_id++) {
+ 		/* if we cached some config but never received assign chanctx,
+@@ -15300,6 +15514,12 @@
+ 		ath12k_iftypes_ext_capa[2].mld_capa_and_ops = cap->mld_cap;
+ 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
+ 
++		if (ath12k_ttlm_supported(ah)) {
++			ath12k_info(ab, "WBE.1.6 AP advertised TTLM offload enabled\n");
++			wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE);
++			wiphy_ext_feature_set(wiphy, NL80211_EXT_FEATURE_AP_ADV_TTLM);
++		}
++
+ 		ieee80211_hw_set(hw, MLO_MCAST_MULTI_LINK_TX);
+ 	}
+ 
+--- a/drivers/net/wireless/ath/ath12k/mac.h
++++ b/drivers/net/wireless/ath/ath12k/mac.h
+@@ -212,6 +212,11 @@
+ void
+ ath12k_mac_op_reconfig_complete(struct ieee80211_hw *hw,
+ 				enum ieee80211_reconfig_type reconfig_type);
++int ath12k_mac_op_adv_ttlm_request(struct ieee80211_hw *hw,
++				   struct ieee80211_vif *vif,
++				   struct cfg80211_adv_ttlm_params *params);
++void ath12k_mac_op_adv_ttlm_cancel(struct ieee80211_hw *hw,
++				   struct ieee80211_vif *vif, u64 cookie);
+ int ath12k_mac_op_add_interface(struct ieee80211_hw *hw,
+ 				struct ieee80211_vif *vif);
+ void ath12k_mac_op_remove_interface(struct ieee80211_hw *hw,
+--- a/drivers/net/wireless/ath/ath12k/wifi7/hw.c
++++ b/drivers/net/wireless/ath/ath12k/wifi7/hw.c
+@@ -1194,6 +1194,8 @@
+ 	.stop                           = ath12k_mac_op_stop,
+ 	.reconfig_complete              = ath12k_mac_op_reconfig_complete,
+ 	.add_interface                  = ath12k_mac_op_add_interface,
++	.adv_ttlm_request		= ath12k_mac_op_adv_ttlm_request,
++	.adv_ttlm_cancel		= ath12k_mac_op_adv_ttlm_cancel,
+ 	.remove_interface		= ath12k_mac_op_remove_interface,
+ 	.update_vif_offload		= ath12k_mac_op_update_vif_offload,
+ 	.config                         = ath12k_mac_op_config,
+--- a/drivers/net/wireless/ath/ath12k/wmi.c
++++ b/drivers/net/wireless/ath/ath12k/wmi.c
+@@ -124,6 +124,11 @@
+ 
+ struct wmi_tlv_mgmt_rx_parse {
+ 	const struct ath12k_wmi_mgmt_rx_params *fixed;
++	bool cu_clear;
++	bool cu_seen;
++	bool cu_supported;
++	bool cu_invalid;
++	bool bpcc_present;
+ 	const u8 *frame_buf;
+ 	bool frame_buf_done;
+ };
+@@ -2054,6 +2059,29 @@
+ 	return ret;
+ }
+ 
++/* WBE clears the CU flag at the DTIM. Category 2 denotes a change
++ * to an existing link. Do not restart the interval on template refresh.
++ */
++static void ath12k_wmi_bcn_cu(struct wmi_bcn_cu *cu,
++			      struct ath12k_link_vif *arvif, u32 id, bool added)
++{
++	u32 vdev = arvif->vdev_id;
++	u32 len = sizeof(*cu) - offsetof(struct wmi_bcn_cu, header);
++
++	memset(cu, 0, sizeof(*cu));
++	cu->partners = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, 0);
++	cu->array = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, len);
++	cu->header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_BCN_TMPL_ML_INFO_CMD, len);
++	cu->hw_link_id = cpu_to_le32(arvif->ar->hw_link_id);
++	if (!id || id == READ_ONCE(arvif->crit_update_id))
++		return;
++
++	if (added)
++		cu->added[vdev / 32] = cpu_to_le32(BIT(vdev % 32));
++	else
++		cu->modified[vdev / 32] = cpu_to_le32(BIT(vdev % 32));
++}
++
+ int ath12k_wmi_bcn_tmpl(struct ath12k_link_vif *arvif,
+ 			struct ieee80211_mutable_offsets *offs,
+ 			struct sk_buff *bcn,
+@@ -2073,6 +2101,7 @@
+ 	void *ptr;
+ 	int ret, len;
+ 	size_t aligned_len = roundup(bcn->len, 4);
++	bool cu;
+ 
+ 	conf = ath12k_mac_get_link_bss_conf(arvif);
+ 	if (!conf) {
+@@ -2082,7 +2111,12 @@
+ 		return -EINVAL;
+ 	}
+ 
++	cu = ahvif->vif->valid_links && vdev_id < 64 &&
++	     wiphy_ext_feature_isset(ath12k_ar_to_hw(ar)->wiphy,
++				     NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE);
+ 	len = sizeof(*cmd) + sizeof(*bcn_prb_info) + TLV_HDR_SIZE + aligned_len;
++	if (cu)
++		len += sizeof(struct wmi_bcn_cu);
+ 
+ 	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, len);
+ 	if (!skb)
+@@ -2132,11 +2166,23 @@
+ 	tlv = ptr;
+ 	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_BYTE, aligned_len);
+ 	memcpy(tlv->value, bcn->data, bcn->len);
++	if (cu)
++		ath12k_wmi_bcn_cu((void *)(tlv->value + aligned_len), arvif,
++				  offs->crit_update_id,
++				  conf->csa_active || conf->color_change_active);
+ 
+ 	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_BCN_TMPL_CMDID);
+ 	if (ret) {
+ 		ath12k_warn(ab, "failed to send WMI_BCN_TMPL_CMDID\n");
+ 		dev_kfree_skb(skb);
++	} else if (cu && offs->crit_update_id != READ_ONCE(arvif->crit_update_id)) {
++		u64 dtim = max_t(u32, conf->beacon_int, 1) *
++			   max_t(u32, conf->dtim_period, 1);
++
++		WRITE_ONCE(arvif->crit_update_after,
++			   jiffies + msecs_to_jiffies(DIV_ROUND_UP_ULL(dtim * 1024, 1000)));
++		/* Publish the new ID after its earliest possible completion. */
++		smp_store_release(&arvif->crit_update_id, offs->crit_update_id);
+ 	}
+ 
+ 	return ret;
+@@ -6418,6 +6464,74 @@
+ 	return 0;
+ }
+ 
++/* The firmware exposes eight 16-bit CU maps on management RX.
++ * A completely clear report is unambiguous even when the firmware
++ * numbers vdevs differently. Never synthesize completion on a timer.
++ */
++static int ath12k_wmi_cu_parse(struct ath12k_base *ab, u16 tag, u16 len,
++			       const void *ptr, void *data)
++{
++	struct wmi_tlv_mgmt_rx_parse *parse = data;
++
++	if (tag != WMI_TAG_MLO_MGMT_RX_CU_PARAMS)
++		return 0;
++
++	if (parse->cu_seen || len != 16) {
++		parse->cu_invalid = true;
++		return 0;
++	}
++	parse->cu_seen = true;
++	parse->cu_clear = !memchr_inv(ptr, 0, len);
++	return 0;
++}
++
++static void ath12k_wmi_cu_done(struct ath12k_link_vif *arvif)
++{
++	/* Pair with the template update's release of the accepted ID. */
++	u32 id = smp_load_acquire(&arvif->crit_update_id);
++
++	if (id && arvif->is_up &&
++	    time_after(jiffies, READ_ONCE(arvif->crit_update_after)))
++		ieee80211_crit_update_done(arvif->ahvif->vif, arvif->link_id, id);
++}
++
++static void ath12k_wmi_mld_ap_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
++	unsigned long links = READ_ONCE(vif->valid_links);
++	struct ath12k_vif_iter *match = data;
++	struct ath12k_link_vif *arvif;
++	unsigned int id;
++
++	if (vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	for_each_set_bit(id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
++		/* A concurrent unlink can leave a bit in the snapshot. */
++		arvif = rcu_dereference(ahvif->link[id]);
++		if (!arvif || !READ_ONCE(arvif->is_created))
++			continue;
++		if (!match)
++			ath12k_wmi_cu_done(arvif);
++		else if (arvif->ar == match->ar && arvif->vdev_id == match->vdev_id)
++			match->arvif = arvif;
++	}
++}
++
++static void ath12k_wmi_cu_clear(struct ath12k_base *ab)
++{
++	struct ath12k_pdev *pdev;
++
++	guard(rcu)();
++	pdev = rcu_dereference(ab->pdevs_active[0]);
++	if (!pdev || !pdev->ar)
++		return;
++
++	ieee80211_iterate_active_interfaces_atomic(ath12k_ar_to_hw(pdev->ar),
++						   IEEE80211_IFACE_ITER_NORMAL,
++						   ath12k_wmi_mld_ap_iter, NULL);
++}
++
+ static int ath12k_wmi_tlv_mgmt_rx_parse(struct ath12k_base *ab,
+ 					u16 tag, u16 len,
+ 					const void *ptr, void *data)
+@@ -6432,7 +6546,15 @@
+ 		if (!parse->frame_buf_done) {
+ 			parse->frame_buf = ptr;
+ 			parse->frame_buf_done = true;
++		} else if (len) {
++			/* WBE supplies the BPCC buffer after the frame. */
++			parse->bpcc_present = true;
+ 		}
++		break;
++	case WMI_TAG_ARRAY_STRUCT:
++		if (parse->cu_supported && len &&
++		    ath12k_wmi_tlv_iter(ab, ptr, len, ath12k_wmi_cu_parse, parse))
++			parse->cu_invalid = true;
+ 		break;
+ 	}
+ 	return 0;
+@@ -6446,6 +6568,18 @@
+ 	const struct ath12k_wmi_mgmt_rx_params *ev;
+ 	const u8 *frame;
+ 	int i, ret;
++
++	scoped_guard(rcu) {
++		struct ath12k_pdev *pdev = rcu_dereference(ab->pdevs_active[0]);
++
++		if (pdev && pdev->ar) {
++			struct wiphy *wiphy = ath12k_ar_to_hw(pdev->ar)->wiphy;
++
++			parse.cu_supported =
++				wiphy_ext_feature_isset(wiphy,
++							NL80211_EXT_FEATURE_BEACON_CRIT_UPDATE);
++		}
++	}
+ 
+ 	ret = ath12k_wmi_tlv_iter(ab, skb->data, skb->len,
+ 				  ath12k_wmi_tlv_mgmt_rx_parse,
+@@ -6481,6 +6615,16 @@
+ 	if (skb->len < (frame - skb->data) + hdr->buf_len) {
+ 		ath12k_warn(ab, "invalid length in mgmt rx hdr ev");
+ 		return -EPROTO;
++	}
++
++	if (parse.cu_clear && !parse.cu_invalid && parse.bpcc_present &&
++	    hdr->buf_len >= 24) {
++		const struct ieee80211_hdr *mgmt = (const void *)frame;
++
++		if (ieee80211_is_probe_req(mgmt->frame_control) ||
++		    ieee80211_is_assoc_req(mgmt->frame_control) ||
++		    ieee80211_is_reassoc_req(mgmt->frame_control))
++			ath12k_wmi_cu_clear(ab);
+ 	}
+ 
+ 	/* shift the sk_buff to point to `frame` */
+@@ -10593,6 +10737,102 @@
+ 	rcu_read_unlock();
+ }
+ 
++static void ath12k_wmi_adv_ttlm_event(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	const struct wmi_tlv *tlv = (const void *)skb->data;
++	const struct wmi_adv_ttlm_event *ev;
++	struct cfg80211_adv_ttlm_event event = {};
++	struct ath12k_adv_ttlm *t;
++	struct ath12k_vif_iter match = {};
++	struct ath12k_pdev *pdev;
++	struct ath12k_link_vif *arvif;
++	struct ieee80211_vif *vif;
++	u32 vdev_id, status;
++	u16 bit;
++
++	if (skb->len < sizeof(*tlv) + sizeof(*ev) ||
++	    le32_get_bits(tlv->header, WMI_TLV_TAG) != WMI_TAG_MLO_TID_TO_LINK_MAPPING_EVENT ||
++	    le32_get_bits(tlv->header, WMI_TLV_LEN) < sizeof(*ev) ||
++	    le32_get_bits(tlv->header, WMI_TLV_LEN) > skb->len - sizeof(*tlv))
++		return;
++
++	ev = (const void *)tlv->value;
++	vdev_id = le32_to_cpu(ev->vdev_id);
++	status = le32_to_cpu(ev->status);
++	if (vdev_id >= 64 || status > WMI_ADV_TTLM_DURATION_EXPIRED)
++		return;
++
++	guard(rcu)();
++	/* The supported pair has exactly one pdev on each chip. */
++	pdev = rcu_dereference(ab->pdevs_active[0]);
++	if (!pdev || !pdev->ar)
++		return;
++	match.ar = pdev->ar;
++	match.vdev_id = vdev_id;
++	ieee80211_iterate_active_interfaces_atomic(ath12k_ar_to_hw(match.ar),
++						   IEEE80211_IFACE_ITER_NORMAL,
++						   ath12k_wmi_mld_ap_iter, &match);
++	arvif = match.arvif;
++	if (!arvif || !arvif->is_created ||
++	    arvif->link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
++		return;
++
++	vif = arvif->ahvif->vif;
++	if (vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	t = &arvif->ahvif->adv_ttlm;
++	bit = BIT(arvif->link_id);
++	guard(spinlock_bh)(&t->lock);
++	if (!t->cookie || !(t->links & bit))
++		return;
++
++	ath12k_info(ab, "adv ttlm event vdev %u link %u status %u started %#x\n",
++		    vdev_id, arvif->link_id, status, t->started);
++
++	event.cookie = t->cookie;
++	switch (status) {
++	case WMI_ADV_TTLM_SWITCH_TSF:
++		if (t->cancelled || (t->started & bit) ||
++		    !(READ_ONCE(vif->valid_links) & bit))
++			return;
++		t->started |= bit;
++		event.cmd = NL80211_CMD_ADV_TTLM_STARTED;
++		event.link_id = arvif->link_id;
++		event.switch_tsf = le32_get_bits(ev->switch_tsf, GENMASK(25, 10));
++		ieee80211_adv_ttlm_notify(vif, &event, GFP_ATOMIC);
++		break;
++	case WMI_ADV_TTLM_SWITCH_EXPIRED:
++		if (t->cancelled || t->established || !(t->started & bit))
++			return;
++		/* The other chip's per-link TSF may still be in flight. */
++		t->switched = true;
++		break;
++	case WMI_ADV_TTLM_DURATION_EXPIRED:
++		/* An actual duration expiry releases the MLD even if a TSF
++		 * report was lost. Never use elapsed time to generate an end.
++		 */
++		if (!t->cancelled && time_before(jiffies, t->earliest_end))
++			return;
++		t->cookie = 0;
++		event.cmd = NL80211_CMD_ADV_TTLM_ENDED;
++		ieee80211_adv_ttlm_notify(vif, &event, GFP_ATOMIC);
++		return;
++	default:
++		return;
++	}
++
++	if (!t->switched || t->established || t->started != t->links)
++		return;
++
++	t->established = true;
++	event = (struct cfg80211_adv_ttlm_event) {
++		.cookie = t->cookie,
++		.cmd = NL80211_CMD_ADV_TTLM_ESTABLISHED,
++	};
++	ieee80211_adv_ttlm_notify(vif, &event, GFP_ATOMIC);
++}
++
+ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
+ {
+ 	struct wmi_cmd_hdr *cmd_hdr;
+@@ -10717,6 +10957,9 @@
+ 		break;
+ 	case WMI_MLO_SETUP_COMPLETE_EVENTID:
+ 		ath12k_wmi_event_mlo_setup_complete(ab, skb);
++		break;
++	case WMI_MLO_TID_TO_LINK_MAP_EVENTID:
++		ath12k_wmi_adv_ttlm_event(ab, skb);
+ 		break;
+ 	case WMI_MLO_TEARDOWN_COMPLETE_EVENTID:
+ 		ath12k_wmi_event_teardown_complete(ab, skb);
+@@ -11789,6 +12032,59 @@
+ 		dev_kfree_skb(skb);
+ 	}
+ 
++	return ret;
++}
++
++/* WBE.1.6 AP offload accepts a single upcoming bidirectional mapping.
++ * The beacon uses IEEE link IDs. The scheduler and the disabled bitmap
++ * use the hardware link IDs from service ready, not the pdev indices.
++ */
++int ath12k_wmi_adv_ttlm(struct ath12k_link_vif *arvif,
++			const struct cfg80211_adv_ttlm_params *params,
++			u16 hw_map, u16 disabled)
++{
++	struct ath12k *ar = arvif->ar;
++	struct ath12k_wmi_pdev *wmi = ar->wmi;
++	struct wmi_adv_ttlm_cmd *cmd;
++	struct wmi_adv_ttlm_ie *ie;
++	struct sk_buff *skb;
++	u32 control;
++	int ret, i;
++
++	static_assert(sizeof(*cmd) == 72);
++	static_assert(sizeof(*ie) == 52);
++	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, sizeof(*cmd));
++	if (!skb)
++		return -ENOMEM;
++
++	cmd = (void *)skb->data;
++	cmd->header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_TID_TO_LINK_MAPPING_CMD,
++					     offsetof(struct wmi_adv_ttlm_cmd, array));
++	cmd->pdev_id = cpu_to_le32(ar->pdev->pdev_id);
++	cmd->vdev_id = cpu_to_le32(arvif->vdev_id);
++	cmd->reserved = 0;
++	cmd->array = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_STRUCT, sizeof(*ie));
++	ie = &cmd->ie;
++	ie->header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_TID_TO_LINK_MAPPING_IE,
++					    sizeof(*ie));
++	control = IEEE80211_TTLM_DIRECTION_BOTH |
++		  IEEE80211_TTLM_CONTROL_SWITCH_TIME_PRESENT |
++		  IEEE80211_TTLM_CONTROL_EXPECTED_DUR_PRESENT |
++		  GENMASK(15, 8); /* all eight TIDs */
++	if (params->links <= U8_MAX)
++		control |= IEEE80211_TTLM_CONTROL_LINK_MAP_SIZE;
++	ie->control = cpu_to_le32(control);
++	ie->switch_time = cpu_to_le32(params->switch_time);
++	ie->duration = cpu_to_le32(params->duration);
++	for (i = 0; i < ARRAY_SIZE(ie->ieee_map); ++i) {
++		ie->ieee_map[i] = cpu_to_le32(params->links * 0x10001U);
++		ie->hw_map[i] = cpu_to_le32(hw_map * 0x10001U);
++	}
++	ie->disabled = cpu_to_le32(disabled);
++
++	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_MLO_AP_VDEV_TID_TO_LINK_MAP_CMDID);
++	if (ret)
++		dev_kfree_skb(skb);
+ 	return ret;
+ }
+ 
+--- a/drivers/net/wireless/ath/ath12k/wmi.h
++++ b/drivers/net/wireless/ath/ath12k/wmi.h
+@@ -715,6 +715,7 @@
+ 	WMI_MLO_SETUP_CMDID,
+ 	WMI_MLO_READY_CMDID,
+ 	WMI_MLO_TEARDOWN_CMDID,
++	WMI_MLO_AP_VDEV_TID_TO_LINK_MAP_CMDID = WMI_TLV_CMD(WMI_GRP_MLO) + 6,
+ };
+ 
+ enum wmi_tlv_event_id {
+@@ -938,6 +939,7 @@
+ 	WMI_MLO_LINK_SET_ACTIVE_RESP_EVENTID = WMI_EVT_GRP_START_ID(WMI_GRP_MLO),
+ 	WMI_MLO_SETUP_COMPLETE_EVENTID,
+ 	WMI_MLO_TEARDOWN_COMPLETE_EVENTID,
++	WMI_MLO_TID_TO_LINK_MAP_EVENTID = WMI_EVT_GRP_START_ID(WMI_GRP_MLO) + 4,
+ };
+ 
+ enum wmi_tlv_pdev_param {
+@@ -2036,9 +2038,14 @@
+ 	WMI_TAG_RSSI_DBM_CONVERSION_PARAMS_INFO_FIXED_PARAM = 0x427,
+ 	WMI_TAG_RSSI_DBM_CONVERSION_PARAMS_INFO,
+ 	WMI_TAG_RSSI_DBM_CONVERSION_TEMP_OFFSET_INFO,
++	WMI_TAG_BCN_TMPL_ML_INFO_CMD = 0x436,
++	WMI_TAG_MLO_MGMT_RX_CU_PARAMS = 0x439,
+ 	WMI_TAG_MLO_PARAMS_PEER_DELETE = 0x43E,
+ 	WMI_TAG_HALPHY_CTRL_PATH_CMD_FIXED_PARAM = 0x442,
+ 	WMI_TAG_HALPHY_CTRL_PATH_EVENT_FIXED_PARAM,
++	WMI_TAG_MLO_TID_TO_LINK_MAPPING_CMD = 0x472,
++	WMI_TAG_MLO_TID_TO_LINK_MAPPING_EVENT = 0x473,
++	WMI_TAG_MLO_TID_TO_LINK_MAPPING_IE = 0x474,
+ 	WMI_TAG_MAX
+ };
+ 
+@@ -4510,6 +4517,47 @@
+ 	struct ath12k_wmi_mac_addr_params peer_macaddr;
+ } __packed;
+ 
++/* WBE.1.6, one transmitting MLD link, no partner profile array. */
++struct wmi_bcn_cu {
++	__le32 partners;
++	__le32 array;
++	__le32 header;
++	__le32 hw_link_id;
++	__le32 added[2];
++	__le32 modified[2];
++} __packed;
++
++struct wmi_adv_ttlm_ie {
++	__le32 header;
++	__le32 control;
++	__le32 switch_time;
++	__le32 duration;
++	__le32 ieee_map[4];
++	__le32 hw_map[4];
++	__le32 disabled;
++} __packed;
++
++struct wmi_adv_ttlm_cmd {
++	__le32 header;
++	__le32 pdev_id;
++	__le32 vdev_id;
++	__le32 reserved;
++	__le32 array;
++	struct wmi_adv_ttlm_ie ie;
++} __packed;
++
++enum wmi_adv_ttlm_status {
++	WMI_ADV_TTLM_SWITCH_TSF = 0,
++	WMI_ADV_TTLM_SWITCH_EXPIRED = 1,
++	WMI_ADV_TTLM_DURATION_EXPIRED = 2,
++};
++
++struct wmi_adv_ttlm_event {
++	__le32 vdev_id;
++	__le32 status;
++	__le32 switch_tsf;
++} __packed;
++
+ struct wmi_bcn_tx_status_event {
+ 	__le32 vdev_id;
+ 	__le32 tx_status;
+@@ -6745,6 +6793,9 @@
+ int ath12k_wmi_sta_keepalive(struct ath12k *ar,
+ 			     const struct wmi_sta_keepalive_arg *arg);
+ int ath12k_wmi_mlo_setup(struct ath12k *ar, struct wmi_mlo_setup_arg *mlo_params);
++int ath12k_wmi_adv_ttlm(struct ath12k_link_vif *arvif,
++			const struct cfg80211_adv_ttlm_params *params,
++			u16 hw_map, u16 disabled);
+ int ath12k_wmi_mlo_ready(struct ath12k *ar);
+ int ath12k_wmi_mlo_teardown(struct ath12k *ar);
+ void ath12k_wmi_fw_stats_dump(struct ath12k *ar,
