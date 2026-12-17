@@ -1,0 +1,123 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH] wifi: ath12k: reconnect a two-chip STA after dormant link restoration
+
+An IPQ5332 and QCN9274 station may reconnect while an advertised TTLM
+is still active. It then associates with two valid links but selects
+only the usable one. At expiry mac80211 clears dormancy and notifies
+the driver. The second link still has no channel and transmissions
+assigned to it can fail.
+
+Remember that specific association. When its missing link becomes
+usable again, request a full reconnect once the STA is authorized.
+Handle either event order under the wiphy lock and consume the
+request before queueing it. Do not change live vdev membership.
+Leave AP, P2P, other hardware and normal associations alone.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -557,6 +557,9 @@
+ 
+ 	enum ieee80211_sta_state state;
+ 
++	/* STA association that started with a dormant partner link. */
++	u16 assoc_dormant_links;
++	bool restore_pending;
+ 	bool enable_4addr;
+ };
+ 
+--- a/drivers/net/wireless/ath/ath12k/mac.c
++++ b/drivers/net/wireless/ath/ath12k/mac.c
+@@ -4572,6 +4572,48 @@
+ 	return ret;
+ }
+ 
++static bool ath12k_mac_sta_dormant_pair(struct ath12k_hw *ah)
++{
++	enum ath12k_hw_rev first, second;
++
++	if (ah->num_radio != 2 || ah->radio[0].ab->ag->num_devices != 2)
++		return false;
++
++	first = ah->radio[0].ab->hw_rev;
++	second = ah->radio[1].ab->hw_rev;
++	return (first == ATH12K_HW_IPQ5332_HW10 && second == ATH12K_HW_QCN9274_HW20) ||
++	       (second == ATH12K_HW_IPQ5332_HW10 && first == ATH12K_HW_QCN9274_HW20);
++}
++
++/* The two-device STA selects only usable links at association. Clearing
++ * dormant_links on TTLM expiry does not create the missing partner vdev.
++ * Reconnect the whole MLD once, after both restoration and authorization.
++ */
++static void ath12k_mac_sta_restore_links(struct ieee80211_vif *vif,
++					 struct ath12k_sta *ahsta)
++{
++	u16 missing = ahsta->assoc_dormant_links;
++
++	if (!missing || !vif->cfg.assoc || vif->dormant_links || vif->suspended_links)
++		return;
++
++	if (ahsta->state != IEEE80211_STA_AUTHORIZED) {
++		ahsta->restore_pending = true;
++		return;
++	}
++
++	ahsta->restore_pending = false;
++	ahsta->assoc_dormant_links = 0;
++	if (hweight16(vif->valid_links) != 2 || hweight16(vif->active_links) != 1 ||
++	    (vif->valid_links & ~vif->active_links) != missing)
++		return;
++
++	ath12k_info(ahsta->ahvif->ah->radio[0].ab,
++		    "reconnecting MLO STA after dormant link restoration, valid %#x active %#x\n",
++		    vif->valid_links, vif->active_links);
++	ieee80211_disconnect(vif, true);
++}
++
+ void ath12k_mac_op_vif_cfg_changed(struct ieee80211_hw *hw,
+ 				   struct ieee80211_vif *vif,
+ 				   u64 changed)
+@@ -4587,6 +4629,16 @@
+ 
+ 	lockdep_assert_wiphy(hw->wiphy);
+ 
++	if ((changed & BSS_CHANGED_MLD_VALID_LINKS) &&
++	    vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc &&
++	    ieee80211_vif_is_mld(vif) && !vif->dormant_links && !vif->suspended_links) {
++		rcu_read_lock();
++		sta = ieee80211_find_sta(vif, vif->cfg.ap_addr);
++		if (sta && sta->mlo)
++			ath12k_mac_sta_restore_links(vif, ath12k_sta_to_ahsta(sta));
++		rcu_read_unlock();
++	}
++
+ 	if (changed & BSS_CHANGED_SSID && vif->type == NL80211_IFTYPE_AP) {
+ 		ahvif->u.ap.ssid_len = vif->cfg.ssid_len;
+ 		if (vif->cfg.ssid_len)
+@@ -8148,6 +8200,12 @@
+ 			}
+ 		} else {
+ 			selected_links = ieee80211_vif_usable_links(vif);
++			ahsta->assoc_dormant_links = 0;
++			ahsta->restore_pending = false;
++			if (sta->mlo && !vif->p2p && vif->dormant_links &&
++			    !vif->suspended_links && hweight16(vif->valid_links) == 2 &&
++			    hweight16(selected_links) == 1 && ath12k_mac_sta_dormant_pair(ah))
++				ahsta->assoc_dormant_links = vif->dormant_links;
+ 		}
+ 
+ 		ieee80211_set_active_links(vif, selected_links);
+@@ -8221,8 +8279,11 @@
+ 		ath12k_peer_ml_free(ah, ahsta);
+ exit:
+ 	/* update the state if everything went well */
+-	if (!ret)
++	if (!ret) {
+ 		ahsta->state = new_state;
++		if (new_state == IEEE80211_STA_AUTHORIZED && ahsta->restore_pending)
++			ath12k_mac_sta_restore_links(vif, ahsta);
++	}
+ 
+ 	return ret;
+ }
