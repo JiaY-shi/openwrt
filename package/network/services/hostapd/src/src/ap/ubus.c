@@ -668,6 +668,26 @@ hostapd_bss_adv_ttlm_add(struct hostapd_data *hapd)
 	}
 	blobmsg_close_table(&b, t);
 }
+
+/* Report the same complete EHT Operation element used to build this link's
+ * beacon. It has its own Basic MCS/NSS set, independent of PHY capability. */
+static void
+hostapd_bss_eht_operation_add(struct hostapd_data *hapd)
+{
+	u8 ie[2 + 255], *end;
+	u16 neg;
+
+	if (!hapd->started || !hapd->mld || hapd->csa_in_progress ||
+	    hapd->iface->state != HAPD_IFACE_ENABLED ||
+	    !hostapd_is_eht_enabled(hapd))
+		return;
+
+	neg = hostapd_mld_neg_ttlm_capa(hapd);
+	blobmsg_add_u32(&b, "mld_tid_mapping", neg >> 5);
+	end = hostapd_eid_eht_operation(hapd, ie);
+	if (end > ie)
+		blobmsg_add_hex(&b, "eht_operation", ie, end - ie);
+}
 #endif /* CONFIG_IEEE80211BE */
 
 static void
@@ -698,6 +718,7 @@ hostapd_bss_status_links_add(struct ubus_object *obj)
 					link_bss->adv_ttlm_switch_tsf);
 		hostapd_bss_color_add(link_bss);
 		hostapd_spr_add(link_bss);
+		hostapd_bss_eht_operation_add(link_bss);
 		blobmsg_close_table(&b, l);
 	}
 	blobmsg_close_array(&b, links);
