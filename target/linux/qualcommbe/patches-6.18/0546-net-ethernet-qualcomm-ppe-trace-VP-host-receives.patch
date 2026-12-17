@@ -1,0 +1,270 @@
+From: JiaY-shi <shi05275@163.com>
+Subject: [PATCH 1/2] net: ethernet: qualcomm: ppe: report VP host receives by service code
+
+The Direct Switch ring counters cover buffers and descriptors handled
+by the whole engine. Add per-port counts of complete frames accepted
+by netif_receive_skb(), including the Ethernet header in the byte
+counts. Keep hardware VP lifetime totals across netdevice rebinds.
+Take before/after deltas for the same active VP. Direct forwards and
+unsuccessful deliveries do not enter either bucket.
+
+IPQ53xx EDMA v2 puts the nine-bit RX service code in word1[24:16].
+The WBE.1.6 peer route uses 12 and the PPE keeps 12 as its next code.
+Separate SC12 from all other codes, which can include software VP
+injection misses. Leave the netdevice and station counters untouched.
+
+The optional per-CPU counters are reported in the existing read-only
+ppe/direct_switch debugfs file. No additional RX allocation or lock
+is needed.
+
+Source: openwrt/qca-nss-dp at 6a5c4716ca258d67202fc7964c9294dfefa3ccfa,
+hal/dp_ops/edma_dp/edma_v2/edma_rx.h, EDMA_RXDESC_SERVICE_CODE_GET.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+---
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+index 01fecd2..5bd5f49 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -191,7 +191,8 @@ static void edma_rx_vp_punt_finish(struct edma_rxdesc_pri *rxdesc_pri,
+ 	if (edma_rx_deliver_vp(rxdesc_pri, skb))
+ 		return;
+ 
+-	if (unlikely(!ppe_vp_rx_fallback(edma_ctx->ppe_dev, vp, skb)))
++	if (unlikely(!ppe_vp_rx_fallback(edma_ctx->ppe_dev, vp, skb,
++					 EDMA_RXDESC_SERVICE_CODE_GET(rxdesc_pri))))
+ 		dev_kfree_skb_any(skb);
+ }
+ 
+diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+index 2da7389..7718c0c 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+@@ -76,6 +76,10 @@
+ #define EDMA_RXDESC_DST_INFO_GET(desc)	FIELD_GET(EDMA_RXDESC_DST_INFO_MASK, \
+ 					le32_to_cpu((__force __le32)((desc)->word4)))
+ 
++#define EDMA_RXDESC_SERVICE_CODE_MASK	GENMASK(24, 16)
++#define EDMA_RXDESC_SERVICE_CODE_GET(desc) \
++	FIELD_GET(EDMA_RXDESC_SERVICE_CODE_MASK, le32_to_cpu((__force __le32)(desc)->word1))
++
+ #define EDMA_RXDESC_SRC_INFO_MASK	GENMASK(15, 0)
+ #define EDMA_RXDESC_SRC_INFO_GET(desc)	FIELD_GET(EDMA_RXDESC_SRC_INFO_MASK, \
+ 					le32_to_cpu((__force __le32)((desc)->word4)))
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+index 6dfeaa3..d80e890 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.c
+@@ -977,6 +977,7 @@ static int ppe_ds_stats_show(struct seq_file *seq, void *unused)
+ 			   atomic64_read(&ds->rx_retries), atomic64_read(&ds->refill_wakes));
+ 	}
+ 	mutex_unlock(&ppe_ds_lock);
++	ppe_vp_rx_stats_show(provider->ppe_dev, seq);
+ 	return 0;
+ }
+ DEFINE_SHOW_ATTRIBUTE(ppe_ds_stats);
+@@ -984,7 +985,7 @@ DEFINE_SHOW_ATTRIBUTE(ppe_ds_stats);
+ int ppe_ds_setup(struct ppe_device *ppe_dev)
+ {
+ 	static const char * const irq_names[] = { "rxdesc", "rxfill", "txcmpl" };
+-	struct ppe_sc_cfg sc = { .next_service_code = 12 };
++	struct ppe_sc_cfg sc = { .next_service_code = PPE_DS_SERVICE_CODE };
+ 	struct ppe_ds_provider *provider;
+ 	struct device_node *np;
+ 	unsigned long flags;
+@@ -1004,7 +1005,7 @@ int ppe_ds_setup(struct ppe_device *ppe_dev)
+ 	set_bit(PPE_SC_BYPASS_EGRESS_SOURCE_FLTR, sc.bitmaps.egress);
+ 	set_bit(PPE_SC_BYPASS_EGRESS_BRIDGING_FWD, sc.bitmaps.egress);
+ 	set_bit(PPE_SC_BYPASS_EGRESS_L2_SOURCE_SECURITY, sc.bitmaps.egress);
+-	ret = ppe_sc_config_set(ppe_dev, 12, sc);
++	ret = ppe_sc_config_set(ppe_dev, PPE_DS_SERVICE_CODE, sc);
+ 	if (ret)
+ 		goto free_provider;
+ 	/* Isolate DS queue offsets from the CPU RSS profile. Both priority and
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.h b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.h
+index d9e0074..b662c1f 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_ds.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_ds.h
+@@ -2,6 +2,9 @@
+ #ifndef _QCOM_PPE_DS_INTERNAL_H
+ #define _QCOM_PPE_DS_INTERNAL_H
+ 
++/* Must match the WBE.1.6 peer Direct Switch routing command. */
++#define PPE_DS_SERVICE_CODE	12
++
+ struct ppe_device;
+ 
+ int ppe_ds_setup(struct ppe_device *ppe_dev);
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+index 5b67541..28970e2 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.c
+@@ -40,7 +40,9 @@
+ #include <linux/rhashtable.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/regmap.h>
++#include <linux/seq_file.h>
+ #include <linux/skbuff.h>
++#include <linux/u64_stats_sync.h>
+ 
+ #include <net/ip.h>
+ 
+@@ -48,6 +50,7 @@
+ #include "edma_tx.h"
+ #include "ppe.h"
+ #include "ppe_config.h"
++#include "ppe_ds.h"
+ #include "ppe_flowtable.h"
+ #include "ppe_regs.h"
+ #include "ppe_vp.h"
+@@ -68,11 +71,23 @@ struct ppe_vp_slot {
+ 	bool miss_disabled;
+ };
+ 
++/* Cumulative per hardware port, independent of device rebinds. */
++struct ppe_vp_rx_pcpu {
++	struct u64_stats_sync syncp;
++	struct {
++		u64_stats_t sc12_packets;
++		u64_stats_t sc12_bytes;
++		u64_stats_t other_packets;
++		u64_stats_t other_bytes;
++	} vp[PPE_VP_SLOTS];
++};
++
+ struct ppe_vp {
+ 	struct ppe_device *ppe_dev;
+ 	struct mutex lock;		/* serialises slot allocation */
+ 	struct notifier_block notifier;
+ 	bool inject_disabled;
++	struct ppe_vp_rx_pcpu __percpu *rx;
+ 	struct ppe_vp_slot slots[PPE_VP_SLOTS];
+ };
+ 
+@@ -494,11 +509,67 @@ unlock:
+ 	return ret;
+ }
+ 
++static void ppe_vp_rx_record(struct ppe_vp *vp, int i, u16 sc, unsigned int len)
++{
++	struct ppe_vp_rx_pcpu *p;
++
++	if (!vp->rx)
++		return;
++
++	p = this_cpu_ptr(vp->rx);
++	u64_stats_update_begin(&p->syncp);
++	if (sc == PPE_DS_SERVICE_CODE) {
++		u64_stats_inc(&p->vp[i].sc12_packets);
++		u64_stats_add(&p->vp[i].sc12_bytes, len);
++	} else {
++		u64_stats_inc(&p->vp[i].other_packets);
++		u64_stats_add(&p->vp[i].other_bytes, len);
++	}
++	u64_stats_update_end(&p->syncp);
++}
++
++void ppe_vp_rx_stats_show(struct ppe_device *ppe_dev, struct seq_file *seq)
++{
++	struct ppe_vp *vp = READ_ONCE(ppe_dev->vp);
++	int i, cpu;
++
++	if (!vp || !vp->rx)
++		return;
++
++	for (i = 0; i < PPE_VP_SLOTS; i++) {
++		u64 sc_pkts = 0, sc_bytes = 0, other_pkts = 0, other_bytes = 0;
++
++		for_each_possible_cpu(cpu) {
++			struct ppe_vp_rx_pcpu *p = per_cpu_ptr(vp->rx, cpu);
++			u64 pkts, bytes, rest_pkts, rest_bytes;
++			unsigned int start;
++
++			do {
++				start = u64_stats_fetch_begin(&p->syncp);
++				pkts = u64_stats_read(&p->vp[i].sc12_packets);
++				bytes = u64_stats_read(&p->vp[i].sc12_bytes);
++				rest_pkts = u64_stats_read(&p->vp[i].other_packets);
++				rest_bytes = u64_stats_read(&p->vp[i].other_bytes);
++			} while (u64_stats_fetch_retry(&p->syncp, start));
++
++			sc_pkts += pkts;
++			sc_bytes += bytes;
++			other_pkts += rest_pkts;
++			other_bytes += rest_bytes;
++		}
++		if (sc_pkts || other_pkts)
++			seq_printf(seq, "cpu_vp:%d sc12_packets:%llu sc12_bytes:%llu other_packets:%llu other_bytes:%llu\n",
++				   i + PPE_VP_PORT_BASE, sc_pkts, sc_bytes,
++				   other_pkts, other_bytes);
++	}
++}
++
+ /**
+  * ppe_vp_rx_fallback - Fail a VP uplink open after a hardware flow miss
+  * @ppe_dev: PPE device
+  * @vp: source virtual port of the punt
+  * @skb: complete punted frame, Ethernet header first
++ * @service_code: EDMA service code from the first receive descriptor
+  *
+  * Tuple gating makes a miss anomalous: software installed the flow but the
+  * hardware did not match it. Disable further injection for the whole VP
+@@ -508,9 +579,11 @@ unlock:
+  *
+  * Return: true if the software receive path consumed the frame.
+  */
+-bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp, struct sk_buff *skb)
++bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp, struct sk_buff *skb,
++			u16 service_code)
+ {
+ 	struct ppe_vp *vpt = ppe_dev->vp;
++	unsigned int len = skb->len;
+ 	struct net_device *dev;
+ 	int i = vp - PPE_VP_PORT_BASE;
+ 
+@@ -529,7 +602,8 @@ bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp, struct sk_buff *skb)
+ 	 */
+ 	ppe_vp_miss_disable(ppe_dev, vp);
+ 	skb->protocol = eth_type_trans(skb, dev);
+-	netif_receive_skb(skb);
++	if (netif_receive_skb(skb) == NET_RX_SUCCESS)
++		ppe_vp_rx_record(vpt, i, service_code, len);
+ 	rcu_read_unlock();
+ 
+ 	return true;
+@@ -675,6 +749,13 @@ int ppe_vp_setup(struct ppe_device *ppe_dev)
+ 	if (!vp)
+ 		return -ENOMEM;
+ 
++	if (IS_ENABLED(CONFIG_DEBUG_FS))
++		vp->rx = devm_alloc_percpu(ppe_dev->dev, struct ppe_vp_rx_pcpu);
++	if (vp->rx) {
++		for_each_possible_cpu(i)
++			u64_stats_init(&per_cpu_ptr(vp->rx, i)->syncp);
++	}
++
+ 	vp->ppe_dev = ppe_dev;
+ 	mutex_init(&vp->lock);
+ 	vp->notifier.notifier_call = ppe_vp_netdev_event;
+diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
+index 03c2857..fd9c524 100644
+--- a/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_vp.h
+@@ -12,6 +12,7 @@
+ struct ppe_device;
+ struct net_device;
+ struct sk_buff;
++struct seq_file;
+ 
+ /* An installed VP-uplink flow is the authority for source-tagged
+  * injection. The flowtable embeds this object in its flow lifetime; the
+@@ -57,7 +58,8 @@ void ppe_vp_put(struct ppe_device *ppe_dev, int vp);
+ int ppe_vp_queue_set(struct ppe_device *ppe_dev, int vp, int queue, int profile);
+ struct net_device *ppe_vp_dev(struct ppe_device *ppe_dev, int vp);
+ bool ppe_vp_rx_fallback(struct ppe_device *ppe_dev, int vp,
+-			struct sk_buff *skb);
++			struct sk_buff *skb, u16 service_code);
++void ppe_vp_rx_stats_show(struct ppe_device *ppe_dev, struct seq_file *seq);
+ void ppe_vp_miss_disable(struct ppe_device *ppe_dev, int vp);
+ int ppe_vp_flow_add(struct ppe_device *ppe_dev, int vp,
+ 		    struct ppe_vp_flow *flow);
