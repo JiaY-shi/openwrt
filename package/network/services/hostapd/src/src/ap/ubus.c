@@ -654,6 +654,48 @@ static const char * const adv_ttlm_state_names[] = {
 	[HOSTAPD_ADV_TTLM_ESTABLISHED] = "established",
 };
 
+/* Common DTIM interval of the active links, in TUs. Zero means no
+ * usable multiple fits the 24-bit advertised TTLM duration field. */
+static u32
+hostapd_adv_ttlm_duration_quantum(struct hostapd_data *hapd)
+{
+	struct hostapd_data *link_bss;
+	u32 quantum = 0;
+
+	for_each_mld_link(link_bss, hapd) {
+		int bi, dtim;
+		u32 interval, x, y;
+
+		if (!link_bss->started ||
+		    link_bss->iface->state != HAPD_IFACE_ENABLED)
+			continue;
+		bi = link_bss->iconf->beacon_int;
+		dtim = hostapd_dtim_period(link_bss);
+		if (bi <= 0 || dtim <= 0 || bi > 0xffffff / dtim)
+			return 0;
+		interval = bi * dtim;
+		if (!quantum) {
+			quantum = interval;
+			continue;
+		}
+
+		/* LCM(a,b) = (a / GCD(a,b)) * b, checked before multiplying. */
+		x = quantum;
+		y = interval;
+		while (y) {
+			u32 rem = x % y;
+
+			x = y;
+			y = rem;
+		}
+		quantum /= x;
+		if (quantum > 0xffffff / interval)
+			return 0;
+		quantum *= interval;
+	}
+	return quantum;
+}
+
 static void
 hostapd_bss_adv_ttlm_add(struct hostapd_data *hapd)
 {
@@ -662,6 +704,8 @@ hostapd_bss_adv_ttlm_add(struct hostapd_data *hapd)
 
 	t = blobmsg_open_table(&b, "adv_ttlm");
 	blobmsg_add_string(&b, "state", adv_ttlm_state_names[mld->adv_ttlm_state]);
+	blobmsg_add_u32(&b, "duration_quantum_tu",
+			hostapd_adv_ttlm_duration_quantum(hapd));
 	if (mld->adv_ttlm_state != HOSTAPD_ADV_TTLM_NONE) {
 		blobmsg_add_u32(&b, "links", mld->adv_ttlm_links);
 		blobmsg_add_u32(&b, "duration", mld->adv_ttlm_duration);
