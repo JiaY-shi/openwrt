@@ -1,0 +1,36 @@
+From: Łukasz Szczur <lukasz2317@gmail.com>
+Subject: [PATCH] net: ethernet: qualcomm: ppe: set the network header of
+ virtual port frames
+
+A flow offloaded to a wireless device comes back through a virtual port and
+is handed straight to dev_queue_xmit(), with only the MAC header set. The
+network header still points to the start of the buffer, into uninitialized
+headroom.
+
+mac80211 reads the DSCP through ip_hdr() to pick the TID and access
+category, and hashes the flow through the network header to pick the fair
+queue. Both then depend on stale data, so the packets of one TCP connection
+can be spread over different TIDs and queues and arrive out of order.
+
+On an IPQ9570 with QCN9274, a station that gets 921 Mbit/s with hardware
+offload disabled drops to 262 Mbit/s with it enabled. With this change it
+gets 929 Mbit/s.
+
+Set the network header behind the Ethernet header.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+@@ -477,6 +477,11 @@ static bool edma_rx_deliver_vp(struct ed
+ 
+ 	skb->dev = dev;
+ 	skb_reset_mac_header(skb);
++	/* The transmit path of a wireless device picks the TID from the DSCP
++	 * and the fair queue from the flow hash, both read through the network
++	 * header, which nothing else has set on this frame.
++	 */
++	skb_set_network_header(skb, ETH_HLEN);
+ 	skb->protocol = eth_hdr(skb)->h_proto;
+ 	dev_queue_xmit(skb);
+ 	rcu_read_unlock();
